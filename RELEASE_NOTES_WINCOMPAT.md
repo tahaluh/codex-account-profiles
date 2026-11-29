@@ -1,6 +1,6 @@
 # Codex Account Profiles 0.5.7 — Windows 10 & 11 Compatibility Update
 
-**Tested on Windows 10 and Windows 11 (x64).**
+Manage multiple authorized Codex profiles and manually switch between accounts for separate projects and workflows.
 
 This is an independent fork build of Codex Account Profiles. It retains the upstream extension ID, so installing the VSIX replaces the copy with that ID in the selected VS Code instance.
 
@@ -9,9 +9,13 @@ This is an independent fork build of Codex Account Profiles. It retains the upst
 - Keeps Native Integration runtime state local to the VS Code window and confirms the active account from the running backend.
 - Keeps startup probes out of the official Codex handshake, allowing the client to load configuration and history promptly on high-latency connections.
 
+## 0.5.6 physical validation
+
+**Tested on Windows 10 and Windows 11 (x64).**
+
 Manual validation of 0.5.6 on two physical computers confirmed installation, Native Integration, account identity synchronization, preservation of existing conversations, normal message submission, profile persistence across restarts, and startup without unwanted console windows. The automated suite passed 104 tests with zero failures and one POSIX-specific test skipped.
 
-The 0.5.7 candidate removes automatic account rotation on quota exhaustion and removes multi-account startup probes. Profile changes require manual selection. Physical acceptance of 0.5.7 is pending.
+The 0.5.7 candidate removes automatic account rotation on quota exhaustion and removes multi-account startup probes. Workspace selections persist across restarts. Quota errors stay with the active profile and the launcher does not replay the failed request. The 0.5.7 automated suite passed 100 tests with zero failures and one POSIX-specific test skipped. Physical acceptance of 0.5.7 is pending.
 
 Install the VSIX through **Extensions: Install from VSIX...**, then reload VS Code. If you used the experimental v2 launcher, reset the old user-level `chatgpt.cliExecutable` override before running **Codex: Enable Native Integration**. For rollback, run **Codex: Disable Native Integration** and reload. Keep the existing user data, profile directories, and Codex home.
 

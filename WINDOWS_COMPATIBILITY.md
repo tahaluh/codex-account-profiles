@@ -1,10 +1,16 @@
 # Windows compatibility
 
+## 0.5.6 physical validation
+
 **Tested on Windows 10 and Windows 11 (x64).**
 
 Manual validation of 0.5.6 on two physical computers confirmed VSIX installation, Native Integration, account identity synchronization, conversation history preservation, normal message submission, profile persistence across restarts, and the absence of unwanted console windows. Migration from the experimental v2 launcher was also verified. The automated suite passed 104 tests with zero failures and one POSIX-specific test skipped.
 
 Windows ARM64 and x86, full Linux and macOS compatibility for this release, long-term stability, and future versions of the official Codex extension remain unverified.
+
+## Workspace profiles and local history
+
+Profile credentials are isolated. Local chat history, attachments and the conversation index are shared by profiles that use the same shared Codex home. Workspace profile selection does not enforce access control over shared history. Use separate Codex homes if your workflows require separate local conversation stores.
 
 ## Launcher and startup
 
@@ -20,7 +26,7 @@ The last build-tool audit reported two moderate entries for the same `minimatch`
 
 1. Use **Extensions: Install from VSIX...** to install the local Windows x64 candidate over 0.5.6 in the test VS Code profile, then reload the window.
 2. Verify that Codex and the profile view show the same account. Open an existing conversation and send a normal test message.
-3. Select a different authorized profile manually. Check the displayed identity and ensure the conversation still opens. Restart VS Code and check that the chosen profile persists.
+3. Select a different authorized profile manually. Wait for the active identity to update without reloading, check the quota display, and reopen a conversation from the shared local history. Restart VS Code and check that the workspace selection and saved profiles persist.
 4. Open **Codex: Start with Selected Profile** and verify that it prompts you to pick an account. Observe startup for unwanted console windows.
 
 The automated suite for 0.5.7 passed 100 tests with zero failures and one POSIX-specific test skipped. The suite verifies that quota errors remain on the active profile and that turns submitted during a profile switch are rejected. A separate run using the official Windows CLI verified synthetic history and a completed turn against a local synthetic endpoint.

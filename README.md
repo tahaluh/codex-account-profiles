@@ -3,7 +3,7 @@
 [![Visual Studio Marketplace](https://img.shields.io/visual-studio-marketplace/v/tahaluh.tahaluh-codex-account-switcher?label=VS%20Marketplace)](https://marketplace.visualstudio.com/items?itemName=tahaluh.tahaluh-codex-account-switcher)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Codex Account Profiles is a VS Code extension for developers who use more than one authorized Codex account or local Codex profile.
+Manage multiple authorized Codex profiles and manually switch between accounts for separate projects and workflows.
 
 It lets you add accounts with the official `codex login` flow, view quota signals returned by Codex, and choose which authenticated profile should be used by the Codex VS Code integration. Chats and session history stay in the shared Codex home while authentication is switched per selected profile.
 
@@ -19,6 +19,10 @@ Typical uses:
 - Keep Codex chats and sessions available across profile changes.
 
 ## Features
+
+### Manual Account Switching and Workspace Profile Management
+
+Use the Codex Profiles view or **Codex: Switch Profile** to choose a profile. Native Integration applies the choice when the current turn finishes, without reloading VS Code. The selection is saved for the workspace. Quota information is informational and does not control account selection.
 
 - Add accounts through the official `codex login` browser flow.
 - Store each account credential in an isolated local profile.
@@ -60,7 +64,7 @@ In the upcoming resets view, use **Export calendar (.ics)** to save a file you c
 
 ## Installation
 
-**Tested on Windows 10 and Windows 11 (x64).**
+**0.5.6 manual validation:** **Tested on Windows 10 and Windows 11 (x64).**
 
 This independent fork of [Codex Account Profiles](https://github.com/tahaluh/codex-account-profiles) provides a native Windows launcher, bundled CLI discovery, process-tree cleanup, and reliable profile verification and startup. The Marketplace listing above belongs to the upstream project.
 
@@ -158,6 +162,8 @@ When Codex is launched through this extension's launcher:
 An empty or closed tab without a saved rollout no longer cancels the whole switch. Missing conversations are deferred until used; empty sessions are recreated on demand with their original client identity. A conversation with accepted user turns is never replaced by an empty session. If its history is unavailable, the request reports an error and asks you to reopen it from history. Pre-existing account-local conversation/configuration paths are preserved as `.before-shared-*` backups when shared links are first installed. Different windows can use separate conversations concurrently; Codex's own writer lock still protects a conversation already open elsewhere.
 
 The profile view distinguishes waiting for the current response from switching accounts. Each switch carries a unique request ID; stale results cannot complete a newer request. A disconnected launcher or a stalled switch clears pending with an actionable message. If Codex is closed, the choice is saved for its next session.
+
+Profile credentials are isolated. Local chat history, attachments and the conversation index are shared by profiles that use the same shared Codex home. Workspace profile selection does not enforce access control over shared history. Use separate Codex homes if your workflows require separate local conversation stores.
 
 These account profiles manage authentication homes. Codex CLI `--profile` configuration layers are a separate feature.
 
