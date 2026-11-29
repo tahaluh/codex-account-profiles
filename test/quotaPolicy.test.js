@@ -1,6 +1,5 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { confirmedLimitBoundary } = require("../dist/quotaPolicy");
 const { remainingPercent } = require("../dist/codexClient");
 
 const limits = {
@@ -25,11 +24,4 @@ test("remainingPercent uses the smallest remaining limit", () => {
       },
     },
   }), 88);
-});
-
-test("automatic switching requires a confirmed limit followed by a turn boundary", () => {
-  assert.equal(confirmedLimitBoundary(false, 0, 200, 0), undefined);
-  assert.equal(confirmedLimitBoundary(true, 200, 199, 0), undefined);
-  assert.equal(confirmedLimitBoundary(true, 200, 201, 201), undefined);
-  assert.equal(confirmedLimitBoundary(true, 200, 201, 0), 201);
 });

@@ -20,7 +20,11 @@ test("shared history setup is idempotent and preserves credentials and previous 
   assert.equal(prepared.home, home);
   assert.ok(prepared.args.includes(`sqlite_home=${JSON.stringify(shared)}`));
   assert.equal(fs.realpathSync(join(home, "sessions")), join(shared, "sessions"));
-  assert.equal(fs.realpathSync(join(home, "history.jsonl")), join(shared, "history.jsonl"));
+  if (process.platform === "win32") {
+    assert.equal(fs.statSync(join(home, "history.jsonl")).ino, fs.statSync(join(shared, "history.jsonl")).ino);
+  } else {
+    assert.equal(fs.realpathSync(join(home, "history.jsonl")), join(shared, "history.jsonl"));
+  }
   const backups = fs.readdirSync(home).filter((name) => name.startsWith("sessions.before-shared-"));
   assert.equal(backups.length, 1);
   assert.equal(fs.readFileSync(join(home, backups[0], "original.jsonl"), "utf8"), "preserve me");

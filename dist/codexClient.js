@@ -45,73 +45,91 @@ exports.bestLimitBucket = bestLimitBucket;
 exports.remainingPercent = remainingPercent;
 exports.resetLabel = resetLabel;
 const readline = __importStar(require("node:readline"));
-function readReply(child, id) {
-    return new Promise((resolve, reject) => {
-        const rl = readline.createInterface({ input: child.stdout });
-        const cleanup = () => {
-            clearTimeout(timer);
-            rl.close();
-            child.removeListener("error", onError);
-            child.removeListener("exit", onExit);
-        };
-        const onError = (error) => { cleanup(); reject(error); };
-        const onExit = (code) => { cleanup(); reject(new Error(`Codex app-server exited before responding (${code ?? "unknown"})`)); };
-        const timer = setTimeout(() => onError(new Error("Timed out while reading Codex app-server response")), 10000);
-        rl.on("line", (line) => {
-            let message;
-            try {
-                message = JSON.parse(line);
-            }
-            catch {
-                return;
-            }
-            if (!message.method && message.id === id) {
-                cleanup();
-                resolve(message);
-            }
-        });
-        child.once("error", onError);
-        child.once("exit", onExit);
-    });
-}
-async function accountRequest(profile, method, params) {
+const DEFAULT_ACCOUNT_TIMEOUT_MS = 60_000;
+const DEFAULT_INITIALIZE_TIMEOUT_MS = 15_000;
+async function accountRequest(profile, method, params, options = {}) {
+    const { signal, timeoutMs = DEFAULT_ACCOUNT_TIMEOUT_MS, initializeTimeoutMs = DEFAULT_INITIALIZE_TIMEOUT_MS } = options;
+    signal?.throwIfAborted();
     const { spawnCodex } = require("../bin/codex-process");
     const child = spawnCodex(["-c", 'cli_auth_credentials_store="file"', "app-server"], {
         env: { ...process.env, CODEX_HOME: profile.codexHome }, stdio: ["pipe", "pipe", "pipe"],
     });
+    const reader = readline.createInterface({ input: child.stdout });
+    let failed;
+    let pending;
+    const fail = (error) => {
+        failed ??= error;
+        pending?.reject(failed);
+    };
+    const done = new Promise((resolve) => child.once("close", (code) => {
+        fail(new Error(`Codex app-server exited before responding (${code ?? "unknown"})`));
+        resolve();
+    }));
+    child.on("error", fail);
+    child.stdin.on("error", fail);
+    child.stdout.on("error", fail);
+    child.stderr.on("error", fail);
     child.stderr.resume();
-    child.stdin.on("error", () => { });
+    reader.on("line", (line) => {
+        try {
+            const message = JSON.parse(line);
+            if (pending && message && !message.method && message.id === pending.id)
+                pending.receive(message);
+        }
+        catch { /* Ignore lines outside the JSON-RPC response. */ }
+    });
+    const abort = () => pending?.reject(signal?.reason);
+    signal?.addEventListener("abort", abort, { once: true });
+    const send = (message) => child.stdin.write(JSON.stringify(message) + "\n");
+    const request = async (id, rpcMethod, deadline, rpcParams) => {
+        signal?.throwIfAborted();
+        if (failed)
+            throw failed;
+        let timer;
+        try {
+            const message = await new Promise((receive, reject) => {
+                pending = { id, receive, reject };
+                timer = setTimeout(() => reject(new Error(`Codex app-server timed out during ${rpcMethod} after ${deadline} ms`)), deadline);
+                send({ id, method: rpcMethod, ...(rpcParams === undefined ? {} : { params: rpcParams }) });
+            });
+            if (message.error)
+                throw new Error(message.error.message ?? `Codex app-server request failed during ${rpcMethod}`);
+            return message.result ?? {};
+        }
+        finally {
+            clearTimeout(timer);
+            pending = undefined;
+        }
+    };
     try {
-        const initializedReply = readReply(child, 1);
-        child.stdin.write(JSON.stringify({ id: 1, method: "initialize", params: {
-                clientInfo: { name: "codex-account-profiles", title: "Codex Account Profiles", version: "0.5.3" },
-            } }) + "\n");
-        const initialized = await initializedReply;
-        if (initialized.error)
-            throw new Error(initialized.error.message ?? "Codex initialization failed");
-        child.stdin.write(JSON.stringify({ method: "initialized" }) + "\n");
-        const reply = readReply(child, 2);
-        child.stdin.write(JSON.stringify({ id: 2, method, ...(params !== undefined ? { params } : {}) }) + "\n");
-        const response = await reply;
-        if (response.error)
-            throw new Error(response.error.message ?? "Codex account request failed");
-        return response.result ?? {};
+        await request(1, "initialize", initializeTimeoutMs, {
+            clientInfo: { name: "codex-account-profiles", title: "Codex Account Profiles", version: require("../package.json").version },
+        });
+        signal?.throwIfAborted();
+        send({ method: "initialized" });
+        return await request(2, method, timeoutMs, params);
     }
     finally {
-        child.kill();
+        signal?.removeEventListener("abort", abort);
+        reader.close();
+        child.stdin.destroy();
+        child.stdout.destroy();
+        child.stderr.destroy();
+        child.kill("SIGKILL");
+        await done;
     }
 }
-function readRateLimits(profile) {
-    return accountRequest(profile, "account/rateLimits/read");
+function readRateLimits(profile, options) {
+    return accountRequest(profile, "account/rateLimits/read", undefined, options);
 }
-async function readIdentity(profile) {
-    const result = await accountRequest(profile, "account/read", {});
+async function readIdentity(profile, options) {
+    const result = await accountRequest(profile, "account/read", {}, options);
     return result.account ?? {};
 }
-function consumeResetCredit(profile, idempotencyKey, creditId) {
+function consumeResetCredit(profile, idempotencyKey, creditId, options) {
     if (!idempotencyKey.trim())
         return Promise.reject(new Error("A reset attempt ID is required"));
-    return accountRequest(profile, "account/rateLimitResetCredit/consume", { idempotencyKey, ...(creditId ? { creditId } : {}) });
+    return accountRequest(profile, "account/rateLimitResetCredit/consume", { idempotencyKey, ...(creditId ? { creditId } : {}) }, options);
 }
 function extractLimitBuckets(result) {
     const byLimitId = result.rateLimitsByLimitId;

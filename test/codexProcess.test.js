@@ -6,6 +6,57 @@ const os = require("node:os");
 const path = require("node:path");
 const { resolveCodexInvocation } = require("../bin/codex-process");
 
+test("Windows resolves the npm vendor binary in a Unicode prefix and keeps arguments literal", () => {
+  const root = "C:\\Node с пробелом & npm";
+  const exe = path.win32.join(root, "node_modules", "@openai", "codex", "node_modules", "@openai",
+    "codex-win32-x64", "vendor", "x86_64-pc-windows-msvc", "bin", "codex.exe");
+  const files = new Set([path.win32.join(root, "codex.cmd"), exe]);
+  const args = ["app-server", "литерал & \"quote\""];
+  const resolved = resolveCodexInvocation(args, { Path: '"' + root + '"', Electron_Run_As_Node: "1" },
+    { platform: "win32", arch: "x64", exists: file => files.has(file) });
+  assert.equal(resolved.command, exe);
+  assert.deepEqual(resolved.args, args);
+  assert.equal(resolved.env.Electron_Run_As_Node, undefined);
+});
+
+test("current official EXE outranks npm bootstrap and a broken npm shim does not mask another PATH entry", () => {
+  const root = "C:\\npm";
+  const exe = "C:\\VS Code\\openai.chatgpt-current\\bin\\windows-x86_64\\codex.exe";
+  const other = "C:\\tools\\codex.exe";
+  const shim = path.win32.join(root, "codex.cmd");
+  const script = path.win32.join(root, "node_modules", "@openai", "codex", "bin", "codex.js");
+  const options = { platform: "win32", exists: file => [exe, shim, script, other].includes(file) };
+  assert.equal(resolveCodexInvocation([], { Path: root, CODEX_ACCOUNT_PROFILES_FALLBACK_CLI: exe }, options).command, exe);
+  assert.equal(resolveCodexInvocation([], { Path: root + ";C:\\tools" }, options).command, other);
+  assert.throws(() => resolveCodexInvocation([], { Path: root }, { ...options, exists: file => file === shim }), /launcher found/);
+});
+
+test("Windows Native Integration prefers the bundled CLI over a native npm CLI", () => {
+  const official = "C:\\VS Code\\openai.chatgpt-current\\bin\\windows-x86_64\\codex.exe";
+  const npm = "C:\\tools\\codex.exe";
+  const env = { Path: "C:\\tools", CODEX_ACCOUNT_PROFILES_FALLBACK_CLI: official };
+  const options = { platform: "win32", exists: file => [official, npm].includes(file) };
+  assert.equal(resolveCodexInvocation([], env, options).command, npm);
+  const nativeEnv = { ...env, CODEX_ACCOUNT_PROFILES_NATIVE_INTEGRATION: "1" };
+  assert.equal(resolveCodexInvocation([], nativeEnv, options).command, official);
+  assert.equal(resolveCodexInvocation([], nativeEnv, { ...options, exists: file => file === npm }).command, npm);
+});
+
+test("spawn is shell-free and hides Windows console windows", (t) => {
+  const childProcess = require("node:child_process");
+  const spawn = t.mock.method(childProcess, "spawn", () => undefined);
+  const filename = require.resolve("../bin/codex-process");
+  const cached = require.cache[filename];
+  delete require.cache[filename];
+  try {
+    const { spawnCodex } = require(filename);
+    const executable = process.execPath;
+    spawnCodex(["app-server"], { env: { CODEX_ACCOUNT_PROFILES_FALLBACK_CLI: executable } });
+    assert.equal(spawn.mock.calls[0].arguments[2].windowsHide, true);
+    assert.equal(spawn.mock.calls[0].arguments[2].shell, false);
+  } finally { require.cache[filename] = cached; }
+});
+
 test("Windows npm .cmd resolves to JavaScript with no shell interpolation", () => {
   const files = new Set(['C:\\Users\\Test User\\npm\\codex.cmd', 'C:\\Users\\Test User\\npm\\node_modules\\@openai\\codex\\bin\\codex.js']);
   const invocation = resolveCodexInvocation(['app-server', '$x; & value'], { Path: 'C:\\Users\\Test User\\npm', ELECTRON_RUN_AS_NODE: '1' }, {

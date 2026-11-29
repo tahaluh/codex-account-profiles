@@ -1,19 +1,19 @@
 import * as vscode from "vscode";
 import { terminalCommand } from "./terminalCommand";
-import { windowsLauncher } from "./nativeLauncher";
+import { bundledCodex, cliSettingBackup, disableNativeIntegration, enableNativeIntegration, isManagedLauncher, NativeSettings, PreviousCliSetting } from "./nativeLauncher";
 import { collectExportEntries, importProfileEntries, classifyImportFailure } from "./profileTransfer";
 import * as path from "node:path";
 import * as os from "node:os";
 import { randomUUID, createHash } from "node:crypto";
-import { evaluateSwitch, PendingSwitch, SwitchResult, LauncherState, SwitchProgress } from "./switchState";
-import { promises as fs, readFileSync, readdirSync, existsSync } from "node:fs";
+import { confirmedAccount, CurrentAccount, DisplayedAccount, evaluateSwitch, ownedLauncher, PendingSwitch, SwitchResult, LauncherState, SwitchProgress } from "./switchState";
+import { promises as fs, existsSync, readFileSync } from "node:fs";
 import { AccountProfile, AccountStore } from "./accountStore";
-import { readIdentity, readRateLimits, remainingPercent, RateLimits } from "./codexClient";
+import { AccountRequestOptions, consumeResetCredit, readIdentity, readRateLimits, remainingPercent, RateLimits } from "./codexClient";
+import { loginCompletion } from "./loginCompletion";
 import { writeFileAtomic, writeJsonAtomic } from "./fsUtils";
 import { readSharedQuotaCache, writeSharedQuotaCache } from "./quotaCache";
 import { loadCodexProxyEnvironment } from "./proxyEnv";
 import { refreshAccountTokensIfNeeded } from "./authTokens";
-import { confirmedLimitBoundary } from "./quotaPolicy";
 import { isPathInsideRoots } from "./profilePaths";
 import { AccountBackupFile, parseAccountBackup } from "./accountBackup";
 import { formatLimits } from "./quotaPresentation";
@@ -27,14 +27,15 @@ import { collectResetNotifications } from "./resetNotifications";
 import { buildResetSchedule, exportResetCalendar, resetScheduleText } from "./resetSchedule";
 import { ResetDashboardAccount } from "./resetPresentation";
 
-let activeId: string | undefined;
+let selectedId: string | undefined;
+let pendingSwitch: PendingSwitch | undefined;
+let switchError: string | undefined;
+const hostStartedAt = Math.round(Date.now() - process.uptime() * 1000);
 let accountsView: AccountsView | undefined;
 let statusItem: vscode.StatusBarItem | undefined;
 let refreshCursor = 0;
-let automaticSwitchInFlight = false;
 const limitRequests = new Map<string, Promise<RateLimits>>();
 const LIMIT_CACHE_KEY = "codexAccountProfiles.rateLimitCache";
-const PENDING_SWITCH_KEY = "codexAccountProfiles.pendingSwitch";
 const PREVIOUS_CLI_SETTING_KEY = "codexAccountProfiles.previousCliExecutable";
 const NATIVE_INTEGRATION_PROMPTED_KEY = "codexAccountProfiles.nativeIntegrationPrompted";
 const EXTERNAL_AUTH_SIGNATURE_KEY = "codexAccountProfiles.externalAuthSignature";
@@ -42,22 +43,11 @@ const TOKEN_REFRESH_STATE_KEY = "codexAccountProfiles.tokenRefreshState";
 const TEMPORARY_EXTENSION_STORAGE_ID = "tahaluh.tahaluh-codex-account-profiles";
 const LEGACY_CONFIGURATION_SECTION = "codexAccountSwitcher";
 const CONFIGURATION_KEYS = [
-  "autoSwitch",
-  "startupSelectionMode",
-  "startupProbePrompt",
-  "confirmBeforeSwitch",
-  "minimumRemainingPercent",
-  "cooldownMinutes",
   "cacheTtlSeconds",
   "refreshIntervalSeconds",
   "showStatusBar",
   "backgroundTokenRefresh",
 ] as const;
-
-interface PreviousCliSetting {
-  hadGlobalValue: boolean;
-  value?: string;
-}
 
 async function migrateTemporaryExtensionStorage(context: vscode.ExtensionContext, store: AccountStore): Promise<void> {
   if (store.all().length) return;
@@ -68,7 +58,7 @@ async function migrateTemporaryExtensionStorage(context: vscode.ExtensionContext
       ? registry.accounts.filter((account) => account && typeof account.id === "string" && typeof account.name === "string" && typeof account.codexHome === "string")
       : [];
     if (!accounts.length) return;
-    await store.save(accounts.map((account, index) => ({
+    await store.restoreIfEmpty(accounts.map((account, index) => ({
       ...account,
       enabled: account.enabled !== false,
       priority: Number.isFinite(account.priority) ? account.priority : index,
@@ -81,6 +71,14 @@ async function migrateTemporaryExtensionStorage(context: vscode.ExtensionContext
 
 function config() {
   return vscode.workspace.getConfiguration("codexAccountProfiles");
+}
+
+const extensionLifetime = new AbortController();
+const activeLogins = new Set<() => Promise<void>>();
+
+function accountRequestOptions(signal = extensionLifetime.signal): AccountRequestOptions {
+  const seconds = config().get<number>("accountRequestTimeoutSeconds", 60);
+  return { timeoutMs: (Number.isFinite(seconds) ? Math.min(300, Math.max(1, seconds)) : 60) * 1000, signal };
 }
 
 async function migrateLegacyConfiguration(): Promise<void> {
@@ -111,78 +109,67 @@ function codexLoginEnvironment(codexHome: string): Record<string, string> {
   };
 }
 
-async function enableNativeIntegration(context: vscode.ExtensionContext, nativeCli: string): Promise<void> {
+function nativeSettings(context: vscode.ExtensionContext): NativeSettings {
   const chatgpt = vscode.workspace.getConfiguration("chatgpt");
-  if (chatgpt.get<string>("cliExecutable") === nativeCli) return;
-  if (!context.globalState.get<PreviousCliSetting>(PREVIOUS_CLI_SETTING_KEY)) {
-    const inspected = chatgpt.inspect<string>("cliExecutable");
-    await context.globalState.update(PREVIOUS_CLI_SETTING_KEY, {
-      hadGlobalValue: inspected?.globalValue !== undefined,
-      value: inspected?.globalValue,
-    } satisfies PreviousCliSetting);
-  }
-  await chatgpt.update("cliExecutable", nativeCli, vscode.ConfigurationTarget.Global);
+  const inspect = () => chatgpt.inspect<string>("cliExecutable");
+  return {
+    globalValue: () => inspect()?.globalValue,
+    hasWorkspaceOverride: () => {
+      const value = inspect();
+      return value?.workspaceValue !== undefined || value?.workspaceFolderValue !== undefined
+        || value?.workspaceLanguageValue !== undefined || value?.workspaceFolderLanguageValue !== undefined;
+    },
+    isManaged: filename => isManagedLauncher(filename, context.globalStorageUri.fsPath, context.extension.id),
+    ...cliSettingBackup(path.join(context.globalStorageUri.fsPath, "native-cli-previous.json"),
+      () => context.globalState.get<PreviousCliSetting>(PREVIOUS_CLI_SETTING_KEY)),
+    update: value => chatgpt.update("cliExecutable", value, vscode.ConfigurationTarget.Global),
+  };
 }
 
-async function disableNativeIntegration(context: vscode.ExtensionContext, nativeCli: string): Promise<void> {
-  const chatgpt = vscode.workspace.getConfiguration("chatgpt");
-  const previous = context.globalState.get<PreviousCliSetting>(PREVIOUS_CLI_SETTING_KEY);
-  const inspected = chatgpt.inspect<string>("cliExecutable");
-  if (inspected?.globalValue === nativeCli) {
-    await chatgpt.update(
-      "cliExecutable",
-      previous?.hadGlobalValue ? previous.value : undefined,
-      vscode.ConfigurationTarget.Global,
-    );
-  }
-  await context.globalState.update(PREVIOUS_CLI_SETTING_KEY, undefined);
-}
-
-function nativeLauncherPath(context: vscode.ExtensionContext): string {
-  return path.join(context.globalStorageUri.fsPath, "bin", process.platform === "win32" ? "codex-account-profiles.cmd" : "codex-account-profiles");
-}
-
-async function installNativeLauncher(context: vscode.ExtensionContext): Promise<string> {
+async function installNativeLauncher(context: vscode.ExtensionContext, native = true): Promise<string> {
   const source = path.join(context.extensionPath, "bin");
   const destination = path.join(context.globalStorageUri.fsPath, "bin");
-  await fs.mkdir(destination, { recursive: true });
-  await fs.cp(source, destination, { recursive: true, force: true });
-  const launcher = nativeLauncherPath(context);
-  if (process.platform === "win32") {
-    await writeFileAtomic(launcher, windowsLauncher(process.execPath, path.join(destination, "codex-account-profiles"), process.env.CODEX_ACCOUNT_PROFILES_FALLBACK_CLI));
-  } else await fs.chmod(launcher, 0o755);
+  await Promise.all((await fs.readdir(source, { withFileTypes: true })).filter(entry => entry.isFile()).map(async ({ name }) => {
+    await writeFileAtomic(path.join(destination, name), await fs.readFile(path.join(source, name)),
+      name === "codex-account-profiles" && process.platform !== "win32" ? 0o755 : 0o600);
+  }));
+  if (process.platform !== "win32" || !native) return path.join(destination, "codex-account-profiles");
+  if (process.arch !== "x64") throw new Error("Windows Native Integration is currently packaged for x64.");
+  const name = "codex-account-profiles.exe";
+  const binary = await fs.readFile(path.join(source, "windows-x64", name)).catch(() => {
+    throw new Error("Windows launcher is missing from this build. Install the Windows x64 VSIX.");
+  });
+  // A running Windows executable cannot be replaced. A new binary gets a new path.
+  const hash = createHash("sha256").update(binary).digest("hex");
+  const launcher = path.join(destination, "windows-x64", hash, name);
+  if (!existsSync(launcher)) await writeFileAtomic(launcher, binary, 0o700);
+  await writeFileAtomic(path.join(destination, "windows-runtime.txt"), process.execPath);
   return launcher;
-}
-
-function isObsoleteVersionedLauncher(context: vscode.ExtensionContext, configuredCli: string | undefined): boolean {
-  if (!configuredCli || path.basename(configuredCli).replace(/\.cmd$/i, "") !== "codex-account-profiles") return false;
-  const extensionDirectory = path.basename(path.dirname(path.dirname(configuredCli)));
-  return extensionDirectory.startsWith(`${context.extension.id}-`);
 }
 
 function isAuthenticationError(error: unknown): boolean {
   return /\b(auth|authentication|authenticated|unauthenticated|authorization|authorized|credential|credentials|login|logged.?out|sign.?in|token|expired|unauthorized|forbidden|401|403)\b/i.test(String(error));
 }
 
-let discoveredRuntime: string | undefined;
 function runtimeDirectory(context: vscode.ExtensionContext): string {
-  const { runtimeDataDir } = require(path.join(context.extensionPath, "bin", "data-dir.js"));
-  const expected = runtimeDataDir(context.globalStorageUri.fsPath);
-  const belongsToWindow = (directory: string) => {
-    try {
-      const launcher = JSON.parse(readFileSync(path.join(directory, "launcher.json"), "utf8"));
-      return launcher.hostPid === process.pid && Date.now() - launcher.updatedAt < 10000;
-    } catch { return false; }
-  };
-  if (discoveredRuntime && belongsToWindow(discoveredRuntime)) return discoveredRuntime;
-  if (belongsToWindow(expected)) return expected;
-  // Codex may launch before this extension activates and sets its environment.
-  // Discover only a live launcher owned by this extension host, never another window.
-  const root = context.globalStorageUri.fsPath;
-  const candidates = [root];
-  try { candidates.push(...readdirSync(path.join(root, "runtime")).map((name) => path.join(root, "runtime", name))); } catch {}
-  discoveredRuntime = candidates.find(belongsToWindow);
-  return discoveredRuntime || expected;
+  const { hostRuntimeDir } = require("../bin/data-dir");
+  return hostRuntimeDir(context.globalStorageUri.fsPath, process.pid);
+}
+
+function publishHostSelection(context: vscode.ExtensionContext): Promise<void> {
+  return writeJsonAtomic(path.join(runtimeDirectory(context), "host-selection.json"),
+    { hostPid: process.pid, writtenAt: Date.now(), accountId: selectedId });
+}
+
+function profileSelectionFile(context: vscode.ExtensionContext): string | undefined {
+  return context.storageUri && path.join(context.storageUri.fsPath, "selected-profile.json");
+}
+
+async function selectProfile(context: vscode.ExtensionContext, accountId: string | undefined): Promise<void> {
+  const file = profileSelectionFile(context);
+  if (file) await writeJsonAtomic(file, { accountId });
+  selectedId = accountId;
+  await publishHostSelection(context);
 }
 
 function sharedCodexHome(): string {
@@ -210,7 +197,7 @@ async function getLimits(context: vscode.ExtensionContext, account: AccountProfi
       }
     }
     try {
-      const result = await readRateLimits(account);
+      const result = await readRateLimits(account, accountRequestOptions());
       const currentStore = new AccountStore(context.globalState);
       if (currentStore.all().find(item => item.id === account.id)?.importStatus) {
         await currentStore.update(account.id, { importStatus: undefined, importReason: undefined });
@@ -303,49 +290,53 @@ async function clearLimitError(context: vscode.ExtensionContext, accountId: stri
   });
 }
 
-async function readRuntimeJson<T>(context: vscode.ExtensionContext, name: string): Promise<T | undefined> {
-  try { return JSON.parse(await fs.readFile(path.join(runtimeDirectory(context), name), "utf8")) as T; } catch { return undefined; }
+async function readRuntimeJson<T>(directory: string, name: string): Promise<T | undefined> {
+  try { return JSON.parse(await fs.readFile(path.join(directory, name), "utf8")) as T; }
+  catch { return undefined; }
 }
 
-let resolvingSwitch: Promise<{ accountId?: string; pending: boolean; pendingLabel?: string }> | undefined;
-async function resolveDisplayedAccountId(context: vscode.ExtensionContext): Promise<{ accountId?: string; pending: boolean; pendingLabel?: string }> {
+async function readOwnedLauncher(directory: string): Promise<LauncherState | undefined> {
+  return ownedLauncher(await readRuntimeJson<LauncherState>(directory, "launcher.json"), process.pid, hostStartedAt, pid => {
+    try { process.kill(pid, 0); return true; }
+    catch { return false; }
+  });
+}
+
+let resolvingSwitch: Promise<DisplayedAccount> | undefined;
+async function resolveDisplayedAccountId(context: vscode.ExtensionContext): Promise<DisplayedAccount> {
   if (resolvingSwitch) return resolvingSwitch;
   resolvingSwitch = (async () => {
-    const current = await readRuntimeJson<{ accountId?: string; startedAt?: number }>(context, "current-account.json");
-    const pending = context.workspaceState.get<PendingSwitch>(PENDING_SWITCH_KEY);
-    const runtime = await readRuntimeJson<LauncherState>(context, "launcher.json");
-    if (!pending) return { accountId: runtime && Date.now() - (runtime.updatedAt || 0) < 10000 ? current?.accountId ?? activeId : activeId ?? current?.accountId, pending: false };
-    const [result, launcher, progress] = await Promise.all([
-      readRuntimeJson<SwitchResult>(context, "switch-result.json"),
-      readRuntimeJson<LauncherState>(context, "launcher.json"),
-      readRuntimeJson<SwitchProgress>(context, "switch-progress.json"),
+    const directory = runtimeDirectory(context);
+    const pending = pendingSwitch;
+    const [launcher, accountRecord, result, progress] = await Promise.all([
+      readOwnedLauncher(directory),
+      readRuntimeJson<CurrentAccount>(directory, "current-account.json"),
+      pending ? readRuntimeJson<SwitchResult>(directory, "switch-result.json") : undefined,
+      pending ? readRuntimeJson<SwitchProgress>(directory, "switch-progress.json") : undefined,
     ]);
+    const current = confirmedAccount(launcher, accountRecord);
+    const display = () => ({
+      accountId: current?.accountId,
+      selectedId,
+      pendingId: pendingSwitch?.accountId,
+      error: switchError ?? launcher?.error,
+    });
+    if (!pending || pendingSwitch !== pending) return display();
     const state = evaluateSwitch(pending, current, result, launcher, progress);
-    if (!state.done) return { accountId: pending.accountId, pending: true, pendingLabel: state.label };
-    const latest = context.workspaceState.get<PendingSwitch>(PENDING_SWITCH_KEY);
-    if (latest?.requestId !== pending.requestId || latest?.requestedAt !== pending.requestedAt) {
-      return { accountId: latest?.accountId ?? current?.accountId, pending: Boolean(latest) };
-    }
-    await context.workspaceState.update(PENDING_SWITCH_KEY, undefined);
-    activeId = state.error ? current?.accountId : pending.accountId;
-    await writeJsonAtomic(path.join(runtimeDirectory(context), "selection.json"), { accountId: activeId });
+    if (!state.done) return { ...display(), pendingLabel: state.label };
+    pendingSwitch = undefined;
+    switchError = state.error;
     if (state.error) {
-      const queued = await readRuntimeJson<PendingSwitch>(context, "switch-request.json");
-      if (queued?.requestId === pending.requestId) await fs.unlink(path.join(runtimeDirectory(context), "switch-request.json")).catch(() => undefined);
+      if (selectedId === pending.accountId) {
+        await selectProfile(context, current?.accountId ?? pending.previousSelection).catch(() => {
+          vscode.window.showWarningMessage("Could not save the previous Codex profile selection.");
+        });
+      }
       vscode.window.showWarningMessage(state.error);
     }
-    return { accountId: activeId, pending: false };
+    return display();
   })();
   try { return await resolvingSwitch; } finally { resolvingSwitch = undefined; }
-}
-
-async function readCurrentAccountId(context: vscode.ExtensionContext): Promise<string | undefined> {
-  try {
-    const current = JSON.parse(await fs.readFile(path.join(runtimeDirectory(context), "current-account.json"), "utf8"));
-    return current.accountId;
-  } catch {
-    return activeId;
-  }
 }
 
 async function updateStatusBar(context: vscode.ExtensionContext, store: AccountStore): Promise<void> {
@@ -355,11 +346,21 @@ async function updateStatusBar(context: vscode.ExtensionContext, store: AccountS
     return;
   }
   statusItem.show();
-  const accountId = await readCurrentAccountId(context);
-  const account = store.all().find((item) => item.id === accountId) ?? store.all().find((item) => item.id === activeId);
-  if (!account) {
-    statusItem.text = "◆ Codex account";
-    statusItem.tooltip = "Select Codex account";
+  const state = await resolveDisplayedAccountId(context);
+  const accounts = store.all();
+  const account = accounts.find((item) => item.id === state.accountId);
+  const selected = accounts.find((item) => item.id === state.selectedId);
+  const pending = accounts.find((item) => item.id === state.pendingId);
+  if (pending || state.error || !account || selected && selected.id !== account.id) {
+    statusItem.text = pending ? `◆ Switching: ${pending.name}`
+      : state.error ? "◆ Codex profile error"
+      : selected ? `◆ Selected: ${selected.name}` : "◆ Codex profile unknown";
+    statusItem.tooltip = [
+      state.pendingLabel,
+      state.error,
+      account ? `Confirmed active profile: ${account.name}` : "Active profile has not been confirmed by Codex in this window.",
+      selected ? `Selected profile: ${selected.name}` : undefined,
+    ].filter(Boolean).join("\n");
     return;
   }
   const cache = context.globalState.get<LimitCache>(LIMIT_CACHE_KEY, {});
@@ -396,9 +397,9 @@ async function reauthenticateAccount(context: vscode.ExtensionContext, store: Ac
       const current = await signature();
       if (!current || current === previous) return;
       try {
-        const identity = await readIdentity(account);
+        const identity = await readIdentity(account, accountRequestOptions());
         if (!identity.email) return;
-        await readRateLimits(account);
+        await readRateLimits(account, accountRequestOptions());
         completed = true;
         clearInterval(poll);
         closeListener.dispose();
@@ -432,84 +433,93 @@ async function selectAccountForReauthentication(context: vscode.ExtensionContext
   if (selected) await reauthenticateAccount(context, store, selected.account);
 }
 
-async function chooseAccount(context: vscode.ExtensionContext, store: AccountStore, minimum: number, excludeId?: string): Promise<{ account: AccountProfile; limits: RateLimits } | undefined> {
-  const cooldownMs = config().get<number>("cooldownMinutes", 10) * 60 * 1000;
-  const candidates = store.all().filter((account) => {
-    if (!account.enabled || account.id === excludeId) return false;
-    if (!account.lastLimitedAt || cooldownMs <= 0) return true;
-    return Date.now() - account.lastLimitedAt >= cooldownMs;
-  });
-  const checked: Array<{ account: AccountProfile; limits: RateLimits; remaining: number }> = [];
-  for (const account of candidates) {
-    try {
-      const limits = await getLimits(context, account);
-      const remaining = remainingPercent(limits);
-      if (remaining >= minimum) checked.push({ account, limits, remaining });
-    } catch (error) {
-      console.warn(`Could not check Codex profile ${account.name}:`, error);
-    }
-  }
-  checked.sort((a, b) => b.remaining - a.remaining || a.account.priority - b.account.priority);
-  return checked[0];
-}
-
 async function addAccount(context: vscode.ExtensionContext, store: AccountStore): Promise<void> {
-  const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const id = randomUUID();
   const codexHome = path.join(context.globalStorageUri.fsPath, "profiles", id);
+  const pending = { id, name: "Pending login", codexHome, enabled: false, priority: 0 };
   await fs.mkdir(codexHome, { recursive: true, mode: 0o700 });
-  const pending = await store.add("Pending login", codexHome, id);
-  await syncLauncherRegistry(context, store);
-
-  const terminal = vscode.window.createTerminal({
-    name: "Codex login",
-    env: codexLoginEnvironment(codexHome),
-  });
-  terminal.show(true);
-  terminal.sendText(codexLoginCommand(context.extensionPath, terminal), true);
-  vscode.window.showInformationMessage("The official Codex login is open. Complete authentication in your browser and close the terminal.");
-  let completed = false;
-  const finishLogin = async (): Promise<boolean> => {
-    if (completed) return true;
-    try {
-      const identity = await readIdentity(pending);
-      if (!identity.email) throw new Error("No authenticated email returned");
-      completed = true;
-      clearInterval(poll);
-      closeListener.dispose();
-      const nickname = await vscode.window.showInputBox({
-        prompt: `Nickname for ${identity.email}`,
-        value: identity.email.split("@")[0],
-        validateInput: (value) => value.trim() ? undefined : "Enter a nickname",
-      });
-      if (!nickname) {
-        await store.remove(id);
-        await fs.rm(codexHome, { recursive: true, force: true }).catch(() => undefined);
-        return false;
+  let terminal: vscode.Terminal | undefined;
+  let poll: NodeJS.Timeout | undefined;
+  let closeListener: vscode.Disposable | undefined;
+  const completion = loginCompletion({
+    verify: async (signal) => {
+      const identity = await readIdentity(pending, accountRequestOptions(signal));
+      return identity.email ? { ...identity, email: identity.email } : undefined;
+    },
+    finalize: async (identity, signal) => {
+      const cancellation = new vscode.CancellationTokenSource();
+      const cancelInput = () => cancellation.cancel();
+      signal.addEventListener("abort", cancelInput, { once: true });
+      try {
+        const nickname = await vscode.window.showInputBox({
+          prompt: `Nickname for ${identity.email}`,
+          value: identity.email.split("@")[0],
+          validateInput: (value) => value.trim() ? undefined : "Enter a nickname",
+        }, cancellation.token);
+        if (!nickname || signal.aborted) {
+          await fs.rm(codexHome, { recursive: true, force: true });
+          return;
+        }
+        const account = await store.addProfile({ ...pending, enabled: true, name: nickname.trim(), ...identity });
+        try {
+          await syncLauncherRegistry(context, store);
+        } catch {
+          vscode.window.showWarningMessage("Profile saved. Reload VS Code to synchronize the Codex launcher registry.");
+          return;
+        }
+        vscode.window.showInformationMessage(`Account ${identity.email} added as '${account.name}'.`);
+        void getLimits(context, account, true).catch(() => undefined)
+          .then(() => updateStatusBar(context, store)).catch(() => undefined);
+        void accountsView?.refresh(true);
+      } finally {
+        signal.removeEventListener("abort", cancelInput);
+        cancellation.dispose();
       }
-      await store.update(id, { name: nickname.trim(), email: identity.email, planType: identity.planType });
-      await syncLauncherRegistry(context, store);
-      const account = { ...pending, name: nickname.trim(), email: identity.email, planType: identity.planType };
-      await getLimits(context, account, true).catch(() => undefined);
-      await updateStatusBar(context, store);
-      void accountsView?.refresh(true);
-      vscode.window.showInformationMessage(`Account ${identity.email} added as '${nickname.trim()}'.`);
-      return true;
-    } catch {
-      return false;
-    }
-  };
-  const poll = setInterval(() => void finishLogin(), 2000);
-  const closeListener = vscode.window.onDidCloseTerminal(async (closed) => {
-    if (closed !== terminal || completed) return;
-    clearInterval(poll);
-    const loggedIn = await finishLogin();
-    if (!loggedIn) {
-      await store.remove(id);
-      await fs.rm(codexHome, { recursive: true, force: true }).catch(() => undefined);
-      vscode.window.showErrorMessage("Could not verify the Codex login. The account was not added.");
-    }
+    },
+    discard: async (error) => {
+      if (!store.all().some(account => account.id === id)) {
+        await fs.rm(codexHome, { recursive: true, force: true });
+      }
+      if (!extensionLifetime.signal.aborted) {
+        vscode.window.showErrorMessage(`Could not complete Codex login${error ? `: ${String(error)}` : "."}`);
+      }
+    },
+    stopWatching: () => {
+      clearInterval(poll);
+      poll = undefined;
+      closeListener?.dispose();
+    },
   });
-  context.subscriptions.push(closeListener);
+  const reportFailure = (error: unknown) => {
+    if (!extensionLifetime.signal.aborted) vscode.window.showErrorMessage(`Could not complete Codex login: ${String(error)}`);
+  };
+  const cancel = async () => {
+    terminal?.dispose();
+    await completion.cancel().catch(reportFailure);
+  };
+  activeLogins.add(cancel);
+  const stop = () => activeLogins.delete(cancel);
+  try {
+    extensionLifetime.signal.throwIfAborted();
+    terminal = vscode.window.createTerminal({ name: "Codex login", env: codexLoginEnvironment(codexHome) });
+    closeListener = vscode.window.onDidCloseTerminal((closed) => {
+      if (closed !== terminal) return;
+      clearInterval(poll);
+      void completion.close().catch(reportFailure).finally(stop);
+    });
+    poll = setInterval(() => {
+      void completion.poll().catch(reportFailure).finally(() => {
+        if (!poll) stop();
+      });
+    }, 2000);
+    terminal.show(true);
+    terminal.sendText(codexLoginCommand(context.extensionPath, terminal), true);
+    vscode.window.showInformationMessage("The official Codex login is open. Complete authentication in your browser and close the terminal.");
+  } catch (error) {
+    stop();
+    await cancel();
+    reportFailure(error);
+  }
 }
 
 async function importCurrentAccount(context: vscode.ExtensionContext, store: AccountStore): Promise<void> {
@@ -521,37 +531,47 @@ async function importCurrentAccount(context: vscode.ExtensionContext, store: Acc
     return;
   }
 
-  const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const id = randomUUID();
   const codexHome = path.join(context.globalStorageUri.fsPath, "profiles", id);
-  await fs.mkdir(codexHome, { recursive: true, mode: 0o700 });
-  await fs.copyFile(sourceAuth, path.join(codexHome, "auth.json"));
-  await fs.chmod(path.join(codexHome, "auth.json"), 0o600).catch(() => undefined);
-
-  const pending = await store.add("Imported account", codexHome, id);
+  const pending = { id, name: "Imported account", codexHome, enabled: false, priority: 0 };
+  let saved = false;
   try {
-    const identity = await readIdentity(pending);
-    if (!identity.email) throw new Error("No authenticated email returned");
-    const existing = store.all().find((account) => account.email === identity.email && account.id !== id);
+    await fs.mkdir(codexHome, { recursive: true, mode: 0o700 });
+    await fs.copyFile(sourceAuth, path.join(codexHome, "auth.json"));
+    await fs.chmod(path.join(codexHome, "auth.json"), 0o600).catch(() => undefined);
+
+    const identity = await vscode.window.withProgress({
+      location: vscode.ProgressLocation.Notification, title: "Verifying the current Codex account", cancellable: true,
+    }, async (_, token) => {
+      const controller = new AbortController();
+      const cancel = token.onCancellationRequested(() => controller.abort());
+      if (token.isCancellationRequested) controller.abort();
+      try {
+        return await readIdentity(pending, accountRequestOptions(AbortSignal.any([controller.signal, extensionLifetime.signal])));
+      } finally { cancel.dispose(); }
+    });
+    if (!identity.email) throw new Error("No authenticated Codex email was returned.");
     const nickname = await vscode.window.showInputBox({
-      prompt: `Nickname for imported account ${identity.email}`,
-      value: existing ? `${identity.email.split("@")[0]} copy` : identity.email.split("@")[0],
+      prompt: `Nickname for ${identity.email}`,
+      value: identity.email.split("@")[0],
       validateInput: (value) => value.trim() ? undefined : "Enter a nickname",
     });
-    if (!nickname) {
-      await store.remove(id);
-      await fs.rm(codexHome, { recursive: true, force: true }).catch(() => undefined);
-      return;
-    }
-    await store.update(id, { name: nickname.trim(), email: identity.email, planType: identity.planType });
+    if (!nickname) return;
+    const account = await store.addProfile({ ...pending, enabled: true, ...identity, name: nickname.trim() });
+    saved = true;
     await syncLauncherRegistry(context, store);
-    await getLimits(context, { ...pending, name: nickname.trim(), email: identity.email, planType: identity.planType }, true).catch(() => undefined);
-    await updateStatusBar(context, store);
-    void accountsView?.refresh(true);
     vscode.window.showInformationMessage(`Imported Codex account ${identity.email}.`);
+    void getLimits(context, account, true).catch(() => undefined)
+      .then(() => updateStatusBar(context, store)).catch(() => undefined);
+    void accountsView?.refresh(true);
   } catch (error) {
-    await store.remove(id);
-    await fs.rm(codexHome, { recursive: true, force: true }).catch(() => undefined);
-    vscode.window.showErrorMessage(`Could not import current Codex account: ${String(error)}`);
+    if (saved) {
+      vscode.window.showWarningMessage("Profile saved. Reload VS Code to synchronize the Codex launcher registry.");
+    } else if (!(error instanceof Error && error.name === "AbortError")) {
+      vscode.window.showErrorMessage(`Could not import current Codex account: ${String(error)}`);
+    }
+  } finally {
+    if (!saved) await fs.rm(codexHome, { recursive: true, force: true }).catch(() => undefined);
   }
 }
 
@@ -655,13 +675,16 @@ async function importAccountsBackup(context: vscode.ExtensionContext, store: Acc
     return;
   }
   const report = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: "Importing Codex profiles", cancellable: false }, async (progress) => {
-    return importProfileEntries(parsed, context.globalStorageUri.fsPath, store.all(), accounts => store.save(accounts), async (account) => {
+    return importProfileEntries(parsed, context.globalStorageUri.fsPath, store.all(), async (accounts) => {
+      const account = accounts[accounts.length - 1];
+      account.priority = (await store.addProfile(account)).priority;
+    }, async (account) => {
       progress.report({ message: `Checking ${account.name}…` });
-      const identity = await readIdentity(account);
+      const identity = await readIdentity(account, accountRequestOptions());
       // account/read alone can return cached identity even when transferred tokens
       // are no longer usable. Verify access with an authenticated quota request.
       try {
-        await readRateLimits(account);
+        await readRateLimits(account, accountRequestOptions());
         return { status: "ready", email: identity.email, planType: identity.planType };
       } catch (error) { return { ...classifyImportFailure(error), email: identity.email, planType: identity.planType }; }
     });
@@ -679,18 +702,15 @@ async function importAccountsBackup(context: vscode.ExtensionContext, store: Acc
 }
 
 async function syncLauncherRegistry(context: vscode.ExtensionContext, store: AccountStore): Promise<void> {
-  await writeJsonAtomic(
+  await store.serialize(() => writeJsonAtomic(
     path.join(context.globalStorageUri.fsPath, "accounts.json"),
     {
       forcedAccountId: null,
-      cliFallback: process.env.CODEX_ACCOUNT_PROFILES_FALLBACK_CLI,
-      startupSelectionMode: config().get<number>("startupSelectionMode", 2),
-      startupProbePrompt: config().get<string>("startupProbePrompt", "Reply with OK."),
-      autoSwitch: config().get<boolean>("autoSwitch", false),
-      cooldownMinutes: config().get<number>("cooldownMinutes", 10),
+      cliFallback: process.env.CODEX_ACCOUNT_PROFILES_FALLBACK_CLI ?? null,
+      accountRequestTimeoutSeconds: config().get<number>("accountRequestTimeoutSeconds", 60),
       accounts: store.all().map(({ id, name, email, planType, codexHome, enabled, priority, importStatus }) => ({ id, name, email, planType, codexHome, enabled: enabled && importStatus !== "needsLogin", priority })),
     },
-  );
+  ));
 
 }
 
@@ -737,7 +757,7 @@ async function deleteAccount(context: vscode.ExtensionContext, store: AccountSto
     return false;
   }
   await store.remove(account.id);
-  if (activeId === account.id) activeId = undefined;
+  if (selectedId === account.id) await selectProfile(context, undefined);
   const limitCache = context.globalState.get<LimitCache>(LIMIT_CACHE_KEY, {});
   const tokenState = context.globalState.get<TokenRefreshState>(TOKEN_REFRESH_STATE_KEY, {});
   delete limitCache[account.id];
@@ -779,19 +799,6 @@ async function showLimits(context: vscode.ExtensionContext, store: AccountStore,
   vscode.window.showInformationMessage(rows.length ? rows.join(" | ") : "No Codex accounts configured.");
 }
 
-async function switchAccount(context: vscode.ExtensionContext, store: AccountStore, force = false): Promise<AccountProfile | undefined> {
-  const selected = await chooseAccount(context, store, config().get<number>("minimumRemainingPercent", 1));
-  if (!selected) {
-    vscode.window.showWarningMessage("No enabled Codex account has enough available quota.");
-    return undefined;
-  }
-  if (!force && config().get<boolean>("confirmBeforeSwitch", true)) {
-    const answer = await vscode.window.showInformationMessage(`Use Codex account '${selected.account.name}'?`, "Switch", "Cancel");
-    if (answer !== "Switch") return undefined;
-  }
-  return selected.account;
-}
-
 async function requestBackendSwitch(context: vscode.ExtensionContext, store: AccountStore, account: AccountProfile, confirm: boolean): Promise<boolean> {
   if (store.all().find(item => item.id === account.id)?.importStatus === "needsLogin") {
     vscode.window.showWarningMessage(`Re-authenticate '${account.name}' on this computer before selecting it.`);
@@ -804,98 +811,32 @@ async function requestBackendSwitch(context: vscode.ExtensionContext, store: Acc
     );
     if (answer !== "Switch") return false;
   }
-  const pending: PendingSwitch = { accountId: account.id, requestedAt: Date.now(), requestId: randomUUID() };
   try {
     await syncLauncherRegistry(context, store);
-    const launcher = await readRuntimeJson<LauncherState>(context, "launcher.json");
-    if (!launcher || Date.now() - (launcher.updatedAt || 0) >= 10000) {
-      // Older launchers need one reload to adopt the window-specific handshake.
-      const pid = Number(await fs.readFile(path.join(runtimeDirectory(context), "codex.pid"), "utf8").catch(() => "0"));
-      let running = false;
-      try { if (pid > 0) { process.kill(pid, 0); running = true; } } catch {}
-      activeId = account.id;
-      await writeJsonAtomic(path.join(runtimeDirectory(context), "selection.json"), { accountId: account.id });
-      await context.workspaceState.update(PENDING_SWITCH_KEY, undefined);
-      vscode.window.showInformationMessage(running
-        ? `Profile '${account.name}' selected. Reload the VS Code window once to activate the updated account switcher.`
-        : `Profile '${account.name}' selected for the next Codex session. Open Codex to use it.`);
+    const directory = runtimeDirectory(context);
+    const launcher = await readOwnedLauncher(directory);
+    const previousSelection = selectedId;
+    switchError = undefined;
+    await selectProfile(context, account.id);
+    if (!launcher?.runtimeId) {
+      pendingSwitch = undefined;
+      vscode.window.showInformationMessage(`Profile '${account.name}' selected for the next Codex session. Open Codex or reload this window to apply it.`);
       void accountsView?.refresh();
       await updateStatusBar(context, store);
       return true;
     }
-    try { await fs.unlink(path.join(runtimeDirectory(context), "switch-result.json")); } catch {}
-    await writeJsonAtomic(
-      path.join(runtimeDirectory(context), "switch-request.json"),
-      pending,
-    );
-    await context.workspaceState.update(PENDING_SWITCH_KEY, pending);
-    await writeJsonAtomic(path.join(runtimeDirectory(context), "selection.json"), { accountId: account.id });
+    const pending: PendingSwitch = { accountId: account.id, requestedAt: Date.now(), requestId: randomUUID(),
+      runtimeId: launcher.runtimeId, previousSelection };
+    await writeJsonAtomic(path.join(directory, "switch-request.json"), pending);
+    pendingSwitch = pending;
     vscode.window.showInformationMessage(`Codex switch to '${account.name}' queued. It will apply after the current request finishes.`);
     await updateStatusBar(context, store);
     void accountsView?.refresh(true);
     return true;
   } catch {
-    vscode.window.showErrorMessage("Could not queue the Codex profile switch.");
+    switchError = "Could not queue the Codex profile switch.";
+    vscode.window.showErrorMessage(switchError);
     return false;
-  }
-}
-
-async function monitorAutomaticSwitch(context: vscode.ExtensionContext, store: AccountStore): Promise<void> {
-  if (!config().get<boolean>("autoSwitch", false)) return;
-  if (automaticSwitchInFlight) return;
-  const now = Date.now();
-  const lastSwitch = context.workspaceState.get<number>("codexAccountProfiles.lastAutoSwitch", 0);
-  if (now - lastSwitch < 30000) return;
-  const dataDir = runtimeDirectory(context);
-  let currentId: string | undefined;
-  let trigger = false;
-  let triggerAt = 0;
-  let finishedAt = 0;
-  try {
-    const current = JSON.parse(await fs.readFile(path.join(dataDir, "current-account.json"), "utf8"));
-    currentId = current.accountId;
-  } catch { return; }
-  try {
-    const event = JSON.parse(await fs.readFile(path.join(dataDir, "turn-finished.json"), "utf8")) as { accountId?: string; finishedAt?: number };
-    if (event.accountId === currentId) finishedAt = Number(event.finishedAt) || 0;
-  } catch { /* No completed message has been reported yet. */ }
-  try {
-    const event = JSON.parse(await fs.readFile(path.join(dataDir, "rate-limit-trigger.json"), "utf8"));
-    trigger = event.accountId === currentId;
-    if (trigger) triggerAt = Number(event.detectedAt) || 0;
-  } catch { /* Automatic switching requires a confirmed launcher event. */ }
-  const current = store.all().find((account) => account.id === currentId && account.enabled);
-  if (!current) return;
-  const lastDecision = context.workspaceState.get<number>("codexAccountProfiles.lastAutoDecision", 0);
-  const eventAt = confirmedLimitBoundary(trigger, triggerAt, finishedAt, lastDecision);
-  if (!eventAt) return;
-  automaticSwitchInFlight = true;
-  try {
-    const currentLimits = await getLimits(context, current, true);
-    const currentRemaining = remainingPercent(currentLimits);
-    if (trigger) await store.markLimited(current.id);
-    // Only move at a message boundary, and only when the current account is
-    // below 100% while another account is completely available.
-    if (currentRemaining >= 100) {
-      await context.workspaceState.update("codexAccountProfiles.lastAutoDecision", eventAt);
-      try { await fs.unlink(path.join(dataDir, "rate-limit-trigger.json")); } catch {}
-      try { await fs.unlink(path.join(dataDir, "turn-finished.json")); } catch {}
-      return;
-    }
-    const next = await chooseAccount(context, store, 100, current.id);
-    try { await fs.unlink(path.join(dataDir, "rate-limit-trigger.json")); } catch { /* Already consumed. */ }
-    try { await fs.unlink(path.join(dataDir, "turn-finished.json")); } catch { /* Already consumed. */ }
-    if (!next) {
-      await context.workspaceState.update("codexAccountProfiles.lastAutoDecision", eventAt);
-      if (trigger) vscode.window.showWarningMessage("The Codex account reached its limit and no other account is available.");
-      return;
-    }
-    await context.workspaceState.update("codexAccountProfiles.lastAutoDecision", eventAt);
-    await context.workspaceState.update("codexAccountProfiles.lastAutoSwitch", now);
-    await requestBackendSwitch(context, store, next.account, false);
-    vscode.window.showInformationMessage(`Limit reached. Automatically switching to '${next.account.name}'.`);
-  } finally {
-    automaticSwitchInFlight = false;
   }
 }
 
@@ -969,7 +910,8 @@ async function applyAccountReset(context: vscode.ExtensionContext, account: Acco
       : `Use '${selectedLabel}' for '${account.name}' (${account.email || "saved account"})? This consumes one banked reset and may change this account's reset dates.`,
       { modal: true }, pending ? "Check / retry reset" : "Use one reset");
     if (!answer) return;
-    const applied = await redeemAccountReset(account, creditId);
+    const applied = await redeemAccountReset(account, creditId, (profile, key, credit) =>
+      consumeResetCredit(profile, key, credit, accountRequestOptions()));
     const messages = {
       reset: `Banked reset applied to '${account.name}'.`,
       alreadyRedeemed: `This reset was already applied to '${account.name}'; no additional reset was consumed.`,
@@ -988,27 +930,47 @@ async function applyAccountReset(context: vscode.ExtensionContext, account: Acco
   }
 }
 
-async function manuallySelectAccount(context: vscode.ExtensionContext, store: AccountStore): Promise<void> {
-  const choices = store.all().filter((account) => account.enabled).map((account) => ({
+async function pickProfile(store: AccountStore, placeHolder: string): Promise<AccountProfile | undefined> {
+  const choices = store.all().filter(account => account.enabled && account.importStatus !== "needsLogin").map((account) => ({
     label: account.name,
     description: [account.email, account.planType].filter(Boolean).join(" / ") || "no email",
     account,
   }));
-  const choice = await vscode.window.showQuickPick(choices, { placeHolder: "Choose the account for the next Codex session" });
-  if (!choice) return;
-  await requestBackendSwitch(context, store, choice.account, true);
+  const choice = await vscode.window.showQuickPick(choices, { placeHolder });
+  return choice?.account;
+}
+
+async function manuallySelectAccount(context: vscode.ExtensionContext, store: AccountStore): Promise<void> {
+  const account = await pickProfile(store, "Choose the account for the next Codex session");
+  if (account) await requestBackendSwitch(context, store, account, true);
 }
 
 export function activate(context: vscode.ExtensionContext): void {
-  const official = vscode.extensions.getExtension("openai.chatgpt");
-  if (official) {
-    const platform = process.platform === "win32" ? "windows" : process.platform === "darwin" ? "macos" : "linux";
-    const arch = process.arch === "arm64" ? "aarch64" : "x86_64";
-    const executable = path.join(official.extensionPath, "bin", `${platform}-${arch}`, process.platform === "win32" ? "codex.exe" : "codex");
-    if (existsSync(executable)) process.env.CODEX_ACCOUNT_PROFILES_FALLBACK_CLI = executable;
-  }
+  const refreshBundledCli = () => {
+    const official = vscode.extensions.getExtension("openai.chatgpt");
+    const executable = bundledCodex(official?.extensionPath, existsSync);
+    if (executable) process.env.CODEX_ACCOUNT_PROFILES_FALLBACK_CLI = executable;
+    else delete process.env.CODEX_ACCOUNT_PROFILES_FALLBACK_CLI;
+  };
+  refreshBundledCli();
+  process.env.CODEX_ACCOUNT_PROFILES_HOST_PID = String(process.pid);
+  process.env.CODEX_ACCOUNT_PROFILES_HOST_STARTED_AT = String(hostStartedAt);
+  const preference = profileSelectionFile(context);
+  try {
+    const saved = preference && JSON.parse(readFileSync(preference, "utf8"));
+    selectedId = typeof saved?.accountId === "string" ? saved.accountId : undefined;
+  } catch { selectedId = undefined; }
+  void publishHostSelection(context).catch(() => {
+    vscode.window.showWarningMessage("Could not publish the selected Codex profile for this window.");
+  });
   process.env.CODEX_ACCOUNT_PROFILES_INSTANCE = process.env.VSCODE_IPC_HOOK_CLI || context.storageUri?.fsPath || String(process.pid);
   const store = new AccountStore(context.globalState);
+  context.subscriptions.push(vscode.extensions.onDidChange(() => {
+    refreshBundledCli();
+    void syncLauncherRegistry(context, store).catch(error => {
+      vscode.window.showWarningMessage(`Could not update the Codex launcher registry: ${String(error)}`);
+    });
+  }));
   accountsView = new AccountsView(context, store, {
     addAccount: () => addAccount(context, store),
     importCurrentAccount: () => importCurrentAccount(context, store),
@@ -1037,20 +999,18 @@ export function activate(context: vscode.ExtensionContext): void {
   void fs.mkdir(context.globalStorageUri.fsPath, { recursive: true })
     .then(() => migrateTemporaryExtensionStorage(context, store))
     .then(() => migrateLegacyConfiguration())
-    .then(async () => {
-      const selection = await readRuntimeJson<{ accountId?: string }>(context, "selection.json");
-      activeId = selection?.accountId;
-      await syncLauncherRegistry(context, store);
-    });
+    .then(() => syncLauncherRegistry(context, store));
   context.subscriptions.push(vscode.workspace.onDidChangeConfiguration((event) => {
-    if (event.affectsConfiguration("codexAccountProfiles.startupSelectionMode")
-      || event.affectsConfiguration("codexAccountProfiles.startupProbePrompt")
-      || event.affectsConfiguration("codexAccountProfiles.autoSwitch")
-      || event.affectsConfiguration("codexAccountProfiles.cooldownMinutes")) {
+    if (event.affectsConfiguration("codexAccountProfiles.accountRequestTimeoutSeconds")) {
       void syncLauncherRegistry(context, store);
     }
   }));
-  const nativeCli = nativeLauncherPath(context);
+  let nativeOperation: Promise<unknown> = Promise.resolve();
+  const runNative = (action: () => Promise<void>) => {
+    const next = nativeOperation.then(action);
+    nativeOperation = next.catch(error => vscode.window.showWarningMessage(`Could not configure Native Codex integration: ${String(error)}`));
+    return nativeOperation;
+  };
   if (!vscode.extensions.getExtension("openai.chatgpt")) {
     void vscode.window.showWarningMessage(
       "The official OpenAI Codex extension is not installed. Account switching is ready, but Codex itself is required.",
@@ -1059,27 +1019,31 @@ export function activate(context: vscode.ExtensionContext): void {
       if (choice === "Find Codex Extension") void vscode.commands.executeCommand("workbench.extensions.search", "@id:openai.chatgpt");
     });
   }
-  void installNativeLauncher(context).then(async () => {
-    const configuredCli = vscode.workspace.getConfiguration("chatgpt").get<string>("cliExecutable");
-    if (isObsoleteVersionedLauncher(context, configuredCli)
-      || process.platform === "win32" && configuredCli === path.join(context.globalStorageUri.fsPath, "bin", "codex-account-profiles")) {
-      await enableNativeIntegration(context, nativeCli);
-      vscode.window.showInformationMessage("Codex launcher path was repaired. Reload the VS Code window.");
-      return;
-    }
-    if (configuredCli === nativeCli || context.globalState.get<boolean>(NATIVE_INTEGRATION_PROMPTED_KEY, false)) return;
-    await context.globalState.update(NATIVE_INTEGRATION_PROMPTED_KEY, true);
-    const choice = await vscode.window.showInformationMessage(
-      "Enable Codex Account Profiles for the official Codex extension? Your current CLI setting will be preserved.",
-      "Enable",
-      "Not Now",
-    );
-    if (choice !== "Enable") return;
-    await enableNativeIntegration(context, nativeCli);
+  const configureNative = async () => {
+    await syncLauncherRegistry(context, store);
+    await enableNativeIntegration(nativeSettings(context), await installNativeLauncher(context));
     vscode.window.showInformationMessage("Native Codex integration configured. Reload the VS Code window.");
-  }).catch(() => {
-    vscode.window.showWarningMessage("Could not configure the official Codex extension. Run Codex: Enable Native Integration.");
-  });
+  };
+  const settings = nativeSettings(context);
+  if (!settings.hasWorkspaceOverride() && settings.isManaged(settings.globalValue())) {
+    void runNative(async () => {
+      const launcher = await installNativeLauncher(context);
+      if (settings.globalValue() === launcher) return;
+      await syncLauncherRegistry(context, store);
+      await enableNativeIntegration(nativeSettings(context), launcher);
+      vscode.window.showInformationMessage("Codex launcher path was updated. Reload the VS Code window.");
+    });
+  } else if (!settings.hasWorkspaceOverride() && (process.platform !== "win32" || process.arch === "x64")
+    && !context.globalState.get<boolean>(NATIVE_INTEGRATION_PROMPTED_KEY, false)) {
+    void (async () => {
+      await context.globalState.update(NATIVE_INTEGRATION_PROMPTED_KEY, true);
+      const choice = await vscode.window.showInformationMessage(
+        "Enable Codex Account Profiles for the official Codex extension? Your current CLI setting will be preserved.",
+        "Enable", "Not Now",
+      );
+      if (choice === "Enable") await runNative(configureNative);
+    })().catch(error => vscode.window.showWarningMessage(`Could not prepare Native Codex integration: ${String(error)}`));
+  }
   statusItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 50);
   statusItem.command = "codexAccountProfiles.switchAccount";
   statusItem.text = "◆ Codex account";
@@ -1097,10 +1061,9 @@ export function activate(context: vscode.ExtensionContext): void {
   context.subscriptions.push(vscode.commands.registerCommand("codexAccountProfiles.showLimits", () => showLimits(context, store)));
   context.subscriptions.push(vscode.commands.registerCommand("codexAccountProfiles.switchAccount", () => manuallySelectAccount(context, store)));
   context.subscriptions.push(vscode.commands.registerCommand("codexAccountProfiles.startCodex", async () => {
-    const account = await switchAccount(context, store, config().get<boolean>("autoSwitch", false));
+    const account = await pickProfile(store, "Choose a profile for the Codex terminal");
     if (!account) return;
-    await installNativeLauncher(context);
-    const launcher = path.join(context.globalStorageUri.fsPath, "bin", "codex-account-profiles");
+    const launcher = await installNativeLauncher(context, false);
     const terminal = vscode.window.createTerminal({ name: `Codex (${account.name})`, env: {
       CODEX_SHARED_HOME: process.env.CODEX_SHARED_HOME || path.join(os.homedir(), ".codex"),
       CODEX_ACCOUNT_PROFILES_DATA: context.globalStorageUri.fsPath,
@@ -1127,8 +1090,6 @@ export function activate(context: vscode.ExtensionContext): void {
   const tokenRefreshTimer = setInterval(() => void runTokenRefreshSweep(context, store), 5 * 60 * 1000);
   context.subscriptions.push({ dispose: () => clearInterval(tokenRefreshTimer) });
   void runTokenRefreshSweep(context, store);
-  const autoSwitchTimer = setInterval(() => void monitorAutomaticSwitch(context, store), 5000);
-  context.subscriptions.push({ dispose: () => clearInterval(autoSwitchTimer) });
   const viewRefreshTimer = setInterval(() => {
     void accountsView?.refresh();
     void updateStatusBar(context, store);
@@ -1144,14 +1105,14 @@ export function activate(context: vscode.ExtensionContext): void {
   context.subscriptions.push(vscode.commands.registerCommand("codexAccountProfiles.openLauncherFolder", () => {
     vscode.commands.executeCommand("revealFileInOS", vscode.Uri.file(context.extensionUri.fsPath));
   }));
-  context.subscriptions.push(vscode.commands.registerCommand("codexAccountProfiles.enableNativeIntegration", async () => {
-    await enableNativeIntegration(context, await installNativeLauncher(context));
-    vscode.window.showInformationMessage("Native Codex integration configured. Reload the VS Code window.");
-  }));
-  context.subscriptions.push(vscode.commands.registerCommand("codexAccountProfiles.disableNativeIntegration", async () => {
-    await disableNativeIntegration(context, nativeCli);
-    vscode.window.showInformationMessage("Previous Codex CLI setting restored. Reload the VS Code window.");
-  }));
+  context.subscriptions.push(vscode.commands.registerCommand("codexAccountProfiles.enableNativeIntegration", () => runNative(configureNative)));
+  context.subscriptions.push(vscode.commands.registerCommand("codexAccountProfiles.disableNativeIntegration", () => runNative(async () => {
+    await disableNativeIntegration(nativeSettings(context));
+    vscode.window.showInformationMessage("Native Codex integration disabled. Reload the VS Code window.");
+  })));
 }
 
-export function deactivate(): void {}
+export async function deactivate(): Promise<void> {
+  extensionLifetime.abort();
+  await Promise.allSettled([...activeLogins].map(cancel => cancel()));
+}

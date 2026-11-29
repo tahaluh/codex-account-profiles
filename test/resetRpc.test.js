@@ -3,13 +3,15 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
 const os = require("node:os");
+const { writeFakeCodex, fakeCodexEnv } = require("./fakeCodex");
 const { readRateLimits, consumeResetCredit } = require("../dist/codexClient");
 
 test("reset RPC uses the selected profile and passes the official idempotency and credit fields", async (t) => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "codex-reset-rpc-"));
-  const previousPath = process.env.PATH;
-  t.after(async () => { process.env.PATH = previousPath; await fs.rm(root, { recursive: true, force: true }); });
-  await fs.writeFile(path.join(root, "codex"), `#!/usr/bin/env node
+  const previous = { ...process.env };
+  t.after(async () => { process.env = previous; await fs.rm(root, { recursive: true, force: true }); });
+  process.env = fakeCodexEnv(root);
+  await writeFakeCodex(root, `#!/usr/bin/env node
 const fs = require('node:fs');
 const path = require('node:path');
 require('node:readline').createInterface({input:process.stdin}).on('line',line=>{
@@ -23,8 +25,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
  }
  console.log(JSON.stringify({id:m.id,result}));
 });
-`, { mode: 0o755 });
-  process.env.PATH = root + path.delimiter + previousPath;
+`);
   const account = { id: "test", codexHome: root };
   const limits = await readRateLimits(account);
   assert.equal(limits.rateLimitResetCredits.credits[0].expiresAt, 200);

@@ -2,6 +2,38 @@
 
 All notable changes to Codex Account Profiles are documented here.
 
+## 0.5.7
+
+- Remove automatic account rotation on quota exhaustion and multi-account startup probes. Require an explicit profile choice when starting a Codex terminal.
+- Forward quota errors to the client. Reject a turn submitted during a profile change and keep conversation restoration separate from message submission.
+- Preserve Windows Native Integration, workspace profile selection, active account confirmation, and shared local conversation history.
+- Automated validation passed 100 tests with zero failures and one POSIX-specific test skipped. **Tested on Windows 10 and Windows 11 (x64).** All 20 physical acceptance checks passed, including independent window selections, workspace persistence, manual switching without a reload, account identity, quota display, history, message submission, and console window suppression.
+
+## 0.5.6
+
+**Tested on Windows 10 and Windows 11 (x64).** Manual validation covered installation, Native Integration, account identity, history, message submission, restart persistence, and console window suppression. The automated suite passed 104 tests with zero failures and one POSIX-specific test skipped.
+
+- Keep startup quota probes out of the official Codex app-server handshake. Native Integration starts with the workspace selection or the first enabled profile when no selection exists.
+- Forward the client's initial RPC handshake without adding an account request or replacing its `initialized` notification. Confirm the profile from the client's account response.
+
+## 0.5.5
+
+- Attribute Windows Native Integration to the VS Code extension host across the native launcher. Keep live runtime files and switch requests isolated by window and launcher session.
+- Restore the workspace's selected profile on startup and show selection, switching, errors and confirmed activity separately. Verify profile authorization using the running backend's account RPC and notify the Codex UI when a switch completes.
+
+## 0.5.4
+
+- Prefer the official extension's bundled CLI for Windows Native Integration. Wait briefly for the current path when the previous executable has disappeared during an update.
+- Document migration from the manual Windows v2 launcher and preserve the original CLI setting across repeated enable and disable cycles.
+- Update the development-only VSIX packager and its lockfile.
+
+- Resolve native Windows Codex executables in npm installations and in the official VS Code extension. Hide console windows for background processes and launch with literal argument vectors.
+- Build and package a Windows x64 EXE for Native Integration. Pass through standard streams and exit codes, terminate the process tree on shutdown, migrate legacy launcher paths, and restore the previous VS Code setting when disabled.
+- Refresh bundled CLI discovery when the official extension changes.
+- Use a configurable 60-second account RPC timeout and a separate 15-second initialization deadline. Cancel active RPCs when verification is interrupted.
+- Share login verification between poll and terminal-close events. Save a completed profile once, serialize registry updates and preserve committed profiles if refreshing the launcher registry fails.
+- Run synthetic Windows regression tests for the EXE, account RPCs, and the profile registry.
+
 ## 0.5.3
 
 - Verify imported credentials with an authenticated quota request instead of treating cached identity as proof of a usable login. Report verified, re-authentication-required, unverified, duplicate, invalid, and failed entries separately.

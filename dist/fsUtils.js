@@ -43,8 +43,14 @@ async function writeJsonAtomic(filePath, value, mode = 0o600) {
 async function writeFileAtomic(filePath, content, mode = 0o600) {
     await node_fs_1.promises.mkdir(path.dirname(filePath), { recursive: true });
     const tempPath = path.join(path.dirname(filePath), `.${path.basename(filePath)}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`);
-    await node_fs_1.promises.writeFile(tempPath, content, { mode });
+    const temporaryFile = await node_fs_1.promises.open(tempPath, "wx", mode);
     try {
+        try {
+            await temporaryFile.writeFile(content);
+        }
+        finally {
+            await temporaryFile.close();
+        }
         await node_fs_1.promises.rename(tempPath, filePath);
         await node_fs_1.promises.chmod(filePath, mode).catch(() => undefined);
     }

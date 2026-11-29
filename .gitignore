@@ -1,6 +1,15 @@
 node_modules/
+.npm-cache/
+bin/windows-x64/
+dist/loginCompletion.js
 *.vsix
 *.log
 .vscode/
 .codex*/
 dist/*.map
+
+# Private development reports retained locally
+/HOTFIX_RPC_RU.md
+/HOTFIX_RUNTIME_RU.md
+/REPORT_WINCOMPAT_RU.md
+/RELEASE_READINESS_RU.md
