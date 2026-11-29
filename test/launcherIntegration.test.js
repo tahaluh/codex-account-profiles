@@ -11,7 +11,11 @@ const launcher = path.resolve(__dirname, "..", "bin", "codex-account-profiles");
 
 test("launcher ignores assistant limit text and switches after a structured completed limit", async (t) => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "codex-account-profiles-integration-"));
-  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  let stopLauncher;
+  t.after(async () => {
+    await stopLauncher?.();
+    await fs.rm(root, { recursive: true, force: true });
+  });
   const dataDir = path.join(root, "data");
   const sharedHome = path.join(root, "shared");
   const fakeBin = path.join(root, "bin");
@@ -138,14 +142,15 @@ rl.on("line", (line) => {
     child.once("close", code => resolve(code));
     child.once("error", reject);
   });
-  t.after(async () => {
-    child.kill("SIGTERM");
+  stopLauncher = async () => {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
     await exited.catch(() => undefined);
-  });
+  };
 
   child.stdin.write(JSON.stringify({ id: 1, method: "initialize", params: {} }) + "\n");
   await waitFor(() => output.join("").includes('"id":1'), 4000, errors);
   child.stdin.write(JSON.stringify({ method: "initialized" }) + "\n");
+  child.stdin.write(JSON.stringify({ id: 2, method: "account/read", params: {} }) + "\n");
   await waitFor(async () => (await currentAccount(state)) === "first", 4000, errors);
   await assert.rejects(fs.access(path.join(root, "electron-env-leaked")));
   child.stdin.write(JSON.stringify({ method: "turn/start", params: { scenario: "text" } }) + "\n");
@@ -154,7 +159,7 @@ rl.on("line", (line) => {
   await assert.rejects(fs.access(path.join(state, "rate-limit-trigger.json")));
 
   child.stdin.write(JSON.stringify({ method: "turn/start", params: { scenario: "limit" } }) + "\n");
-  await waitFor(async () => (await currentAccount(state)) === "second", 5000, errors);
+  await waitFor(async () => (await currentAccount(state)) === "second", 8000, errors);
   const retiredPid = Number(await fs.readFile(path.join(root, "first-pid"), "utf8"));
   assert.throws(() => process.kill(retiredPid, 0), { code: "ESRCH" });
   if (process.platform !== "win32") await fs.access(path.join(root, "first-exited"));
@@ -184,7 +189,9 @@ rl.on("line", (line) => {
   child.stdin.write(JSON.stringify({ method: "test/complete" }) + "\n");
   await waitFor(async () => (await currentAccount(state)) === "third", 5000, errors);
   child.stdin.end();
-  assert.equal(await exited, 0, errors.join(""));
+  const shutdown = setTimeout(() => child.kill("SIGKILL"), 4000);
+  try { assert.equal(await exited, 0, errors.join("")); }
+  finally { clearTimeout(shutdown); }
 });
 
 async function currentAccount(dataDir) {

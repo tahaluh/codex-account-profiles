@@ -168,6 +168,7 @@ function startProxy(dataDir, selected, accounts, backendArgs, autoSwitch, proxyL
   let shared;
   let initRequest;
   let initializedMessage;
+  let clientInitialized = false;
   let exhausted = false;
   let switching = false;
   let lastSwitchError;
@@ -232,16 +233,10 @@ function startProxy(dataDir, selected, accounts, backendArgs, autoSwitch, proxyL
     if (auth) process.stdout.write(JSON.stringify({ method: "account/updated", params: auth }) + "\n");
   }
 
-  function verifyInitialIdentity(backend, account) {
-    void callBackend("account/read", { refreshToken: false }, accountTimeoutMs).then(result => {
-      if (backend === child && !switching) publishIdentity(account, result);
-    }).catch(() => {
-      if (backend === child && !switching && confirmedId !== account.id) reportIdentityError("Could not verify the account reported by Codex.");
-    });
-  }
+
 
   const consumePendingSwitchRequest = async () => {
-    if (!canSwitch() || switching || (owner && !initializedMessage)) return false;
+    if (!canSwitch() || switching || (owner && !clientInitialized)) return false;
     const requestPath = join(dataDir, "switch-request.json");
     const claimedPath = join(dataDir, `.switch-request-${process.pid}.json`);
     if (owner) {
@@ -331,17 +326,16 @@ function startProxy(dataDir, selected, accounts, backendArgs, autoSwitch, proxyL
         }
         if (!replay) {
           clearTimeout(timeout);
-          if (owner) {
-            // Some official clients do not send a separate initialized notification.
-            initializedMessage ??= { method: "initialized" };
-            backendChild.stdin.write(JSON.stringify(initializedMessage) + "\n");
-            verifyInitialIdentity(backendChild, account);
-          } else recordCurrentAccount(dataDir, account);
+          // The original client owns the initial handshake. Identity is confirmed
+          // from its account/read reply, without inserting traffic into bootstrap.
+          if (!owner) recordCurrentAccount(dataDir, account);
           process.stdout.write(line + "\n");
+          clientInitialized = true;
           resolve();
           return;
         }
-        if (initializedMessage) backendChild.stdin.write(JSON.stringify(initializedMessage) + "\n");
+        const notification = initializedMessage ?? (owner ? { method: "initialized" } : undefined);
+        if (notification) backendChild.stdin.write(JSON.stringify(notification) + "\n");
         restoring = true;
         conversations.resetLoaded();
         const restored = conversations.records().map((record) => {
@@ -589,7 +583,7 @@ function startProxy(dataDir, selected, accounts, backendArgs, autoSwitch, proxyL
     }
     try { writeJsonAtomicSync(join(dataDir, "launcher.json"), {
       pid: process.pid, hostPid: owner?.hostPid ?? process.ppid, runtimeId, updatedAt: Date.now(), startedAt: proxyStartedAt,
-      version: "0.5.5",
+      version: "0.5.6",
       phase: switching ? "switching" : canSwitch() ? "idle" : "busy",
       accountId: owner ? confirmedId : current.id, error: identityError, activeTurns: !turnLifecycle.isIdle(),
     }); } catch {}
@@ -618,10 +612,7 @@ function startProxy(dataDir, selected, accounts, backendArgs, autoSwitch, proxyL
       await spawnBackend(current, false);
       return;
     }
-    if (message.method === "initialized") {
-      if (owner && initializedMessage) return;
-      initializedMessage = message;
-    }
+    if (message.method === "initialized") initializedMessage = message;
     // A pending switch is consumed by the terminal backend event. Never switch
     // as a side effect of forwarding an arbitrary client line.
     while (switching) await new Promise((resolve) => setTimeout(resolve, 50));
@@ -723,6 +714,13 @@ async function main() {
       const shared = prepareSharedHome(forced.codexHome);
       start(shared.home, shared.cleanup, { dataDir, accountId: forced.id }, shared.args);
     }
+    return;
+  }
+  // An official client has its own startup deadline. Without an explicit
+  // selection use the first enabled profile, as when standalone probes yield
+  // no result. Keep the same backend throughout initialization.
+  if (owner) {
+    startProxy(dataDir, accounts[0], accounts, args, registry.autoSwitch === true, Number(registry.cooldownMinutes) * 60 * 1000, registryDir, owner, accountTimeoutMs);
     return;
   }
   let selected = accounts[0];
