@@ -22,7 +22,7 @@ Typical uses:
 
 ### Manual Account Switching and Workspace Profile Management
 
-Use the Codex Profiles view or **Codex: Switch Profile** to choose a profile. Native Integration applies the choice when the current turn finishes, without reloading VS Code. The selection is saved for the workspace. Quota information is informational and does not control account selection.
+Use the Codex Profiles view or **Codex: Switch Profile** to choose a profile. Native Integration applies the choice when the current turn finishes, without reloading VS Code. Separate VS Code windows can use independent selections. The workspace selection persists across restarts. Quota information is for reference.
 
 - Add accounts through the official `codex login` browser flow.
 - Store each account credential in an isolated local profile.
@@ -64,13 +64,13 @@ In the upcoming resets view, use **Export calendar (.ics)** to save a file you c
 
 ## Installation
 
-**0.5.6 manual validation:** **Tested on Windows 10 and Windows 11 (x64).**
+**Tested on Windows 10 and Windows 11 (x64).** All 20 manual acceptance checks passed for version 0.5.7.
 
 This independent fork of [Codex Account Profiles](https://github.com/tahaluh/codex-account-profiles) provides a native Windows launcher, bundled CLI discovery, process-tree cleanup, and reliable profile verification and startup. The Marketplace listing above belongs to the upstream project.
 
 1. Install the official OpenAI Codex extension.
-2. Download the Windows x64 VSIX from the [fork releases page](https://github.com/dsm2201/codex-account-profiles/releases).
-3. Choose **Extensions: Install from VSIX...** in VS Code, select the package, and reload the window. The fork retains the upstream extension ID, so installation replaces the copy with that ID in the chosen VS Code instance. For the unpublished 0.5.7 candidate, use the supplied local VSIX.
+2. Download the Windows x64 VSIX from the [0.5.7 release](https://github.com/dsm2201/codex-account-profiles/releases/tag/v0.5.7-winfix.1).
+3. Choose **Extensions: Install from VSIX...** in VS Code, select the package, and reload the window. The fork retains the upstream extension ID, so installation replaces the copy with that ID in the chosen VS Code instance.
 4. For Native Integration, run **Codex: Enable Native Integration**, reload the window, and open Codex.
 
 The VSIX includes the launcher. Native Integration uses the CLI bundled with a supported official Codex extension. The C# compiler is required only when building from source.
@@ -173,7 +173,7 @@ Background token refresh is disabled by default. When enabled, the extension use
 
 ## Responsible Use
 
-This project manages local profiles that you are authorized to use. Version 0.5.7 removes quota-triggered account rotation and multi-profile startup probes. Quota errors remain with the active profile. Choosing a different profile is a manual action. It is not intended to bypass provider policies, account limits, or terms of service. Use only accounts and organizations where you have permission to run Codex.
+This project manages local profiles that you are authorized to use. Version 0.5.7 removes quota-triggered account rotation and multi-profile startup probes. Quota errors remain with the active profile. The extension never automatically resubmits a failed request through another account. Choosing a different profile is a manual action. It is not intended to bypass provider policies, account limits, or terms of service. Use only accounts and organizations where you have permission to run Codex.
 
 ## Development
 
@@ -194,7 +194,7 @@ npm run package
 
 The VS Code entrypoint is `src/extension.ts`. Windows x64 starts the shared JavaScript launcher through the EXE built from `native/WindowsLauncher.cs`. The EXE inherits the three standard streams, propagates the child exit code and uses a Windows Job Object to terminate descendants when it exits. VS Code supplies the official extension path on activation and on extension changes. Windows Native Integration prefers that bundled CLI so it starts with the backend shipped for the official UI. If the saved binary is unavailable at cold start, the launcher waits up to five seconds for the registry to refresh and then tries the local CLI. Reload the window if VS Code has yet to activate the updated installation. Linux and macOS use `bin/codex-account-profiles` directly.
 
-Manual validation of 0.5.6 covered installation, Native Integration, account identity synchronization, conversation history, normal message submission, profile persistence across restarts, and startup without unwanted console windows. For 0.5.6, the automated suite passed 104 tests with zero failures and one POSIX-specific test skipped. The 0.5.7 candidate is pending physical acceptance. See [Windows compatibility](WINDOWS_COMPATIBILITY.md) for test scope and limits.
+The 0.5.7 automated suite passed 100 tests with zero failures and one POSIX-specific test skipped. Manual acceptance passed on two physical computers running Windows 10 x64 and Windows 11 x64. See [Windows compatibility](WINDOWS_COMPATIBILITY.md) for test scope and limits.
 
 ## Contributing
 

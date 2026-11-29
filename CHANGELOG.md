@@ -7,7 +7,7 @@ All notable changes to Codex Account Profiles are documented here.
 - Remove automatic account rotation on quota exhaustion and multi-account startup probes. Require an explicit profile choice when starting a Codex terminal.
 - Forward quota errors to the client. Reject a turn submitted during a profile change and keep conversation restoration separate from message submission.
 - Preserve Windows Native Integration, workspace profile selection, active account confirmation, and shared local conversation history.
-- Automated validation passed 100 tests with zero failures and one POSIX-specific test skipped. Physical acceptance of 0.5.7 is pending.
+- Automated validation passed 100 tests with zero failures and one POSIX-specific test skipped. **Tested on Windows 10 and Windows 11 (x64).** All 20 physical acceptance checks passed, including independent window selections, workspace persistence, manual switching without a reload, account identity, quota display, history, message submission, and console window suppression.
 
 ## 0.5.6
 

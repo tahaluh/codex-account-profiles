@@ -1,4 +1,4 @@
-# Codex Account Profiles 0.5.7 — Windows 10 & 11 Compatibility Update
+# Codex Account Profiles 0.5.7 — Windows 10 & 11 Compatibility
 
 Manage multiple authorized Codex profiles and manually switch between accounts for separate projects and workflows.
 
@@ -9,13 +9,15 @@ This is an independent fork build of Codex Account Profiles. It retains the upst
 - Keeps Native Integration runtime state local to the VS Code window and confirms the active account from the running backend.
 - Keeps startup probes out of the official Codex handshake, allowing the client to load configuration and history promptly on high-latency connections.
 
-## 0.5.6 physical validation
+## 0.5.7 validation
 
 **Tested on Windows 10 and Windows 11 (x64).**
 
-Manual validation of 0.5.6 on two physical computers confirmed installation, Native Integration, account identity synchronization, preservation of existing conversations, normal message submission, profile persistence across restarts, and startup without unwanted console windows. The automated suite passed 104 tests with zero failures and one POSIX-specific test skipped.
+All 20 manual checks passed across two physical computers. The checks covered upgrading over 0.5.6, opening existing conversations, submitting messages and receiving responses, switching profiles in both directions without reloading VS Code, confirming account identity in Codex, viewing informational quotas, choosing profiles independently in separate windows, restoring the workspace selection after restart, and starting without unwanted console windows. The 0.5.7 automated suite passed 100 tests with zero failures and one POSIX-specific test skipped.
 
-The 0.5.7 candidate removes automatic account rotation on quota exhaustion and removes multi-account startup probes. Workspace selections persist across restarts. Quota errors stay with the active profile and the launcher does not replay the failed request. The 0.5.7 automated suite passed 100 tests with zero failures and one POSIX-specific test skipped. Physical acceptance of 0.5.7 is pending.
+Version 0.5.7 uses explicit manual profile selection. It removes quota-triggered account rotation and multi-account startup probes. Quota displays are informational. Usage-limit errors return to the client, and the launcher does not resubmit requests through another account.
+
+Profile credentials stay in separate account homes. Conversation history and attachments are shared when profiles use the same Codex home. Workspace profile selection does not enforce access control over that history.
 
 Install the VSIX through **Extensions: Install from VSIX...**, then reload VS Code. If you used the experimental v2 launcher, reset the old user-level `chatgpt.cliExecutable` override before running **Codex: Enable Native Integration**. For rollback, run **Codex: Disable Native Integration** and reload. Keep the existing user data, profile directories, and Codex home.
 
