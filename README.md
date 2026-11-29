@@ -37,7 +37,6 @@ Typical uses:
 - Detect external `auth.json` changes and prompt to reload when the current Codex session may need it.
 - Load Codex proxy variables from `CODEX_HOME/.env` for extension and launcher workflows.
 - Optionally refresh saved OAuth tokens in the background when a refresh token is present.
-- Optionally switch to another enabled profile only after a confirmed rate-limit event, waiting for the current message to finish.
 
 ## Reset planner and history
 
@@ -67,14 +66,14 @@ This independent fork of [Codex Account Profiles](https://github.com/tahaluh/cod
 
 1. Install the official OpenAI Codex extension.
 2. Download the Windows x64 VSIX from the [fork releases page](https://github.com/dsm2201/codex-account-profiles/releases).
-3. Choose **Extensions: Install from VSIX...** in VS Code, select the package, and reload the window. The fork retains the upstream extension ID, so installation replaces the copy with that ID in the chosen VS Code instance.
+3. Choose **Extensions: Install from VSIX...** in VS Code, select the package, and reload the window. The fork retains the upstream extension ID, so installation replaces the copy with that ID in the chosen VS Code instance. For the unpublished 0.5.7 candidate, use the supplied local VSIX.
 4. For Native Integration, run **Codex: Enable Native Integration**, reload the window, and open Codex.
 
 The VSIX includes the launcher. Native Integration uses the CLI bundled with a supported official Codex extension. The C# compiler is required only when building from source.
 
-### Upgrade from 0.5.4 or 0.5.5
+### Upgrade an existing installation
 
-Install the 0.5.6 VSIX in the same VS Code profile, then reload the window. If Codex started while the extension was replacing its launcher, reload again after the launcher-path notification. Choose the desired account once in each workspace and wait for **Current** in Codex Profiles. A new empty window may need its own selection. 0.5.6 verifies the running backend before labeling a profile as current. Profile directories, conversation history and the VS Code user-data directory should be kept in place.
+Install the Windows x64 VSIX in the same VS Code profile, then reload the window. If Codex started while the extension was replacing its launcher, reload again after the launcher-path notification. Choose the desired account once in each workspace and wait for **Current** in Codex Profiles. A new empty window may need its own selection. The extension verifies the running backend before labeling a profile as current. Profile directories, conversation history and the VS Code user-data directory should be kept in place.
 
 ### Slow connections and VPNs
 
@@ -116,7 +115,7 @@ The extension asks before configuring the Codex extension's CLI executable setti
 | `Codex: Copy Reset Schedule` | Copy upcoming reported dates as text. |
 | `Codex: Show Profile Limits` | Show cached quota information for saved profiles. |
 | `Codex: Switch Profile` | Pick the account used by the next Codex session. |
-| `Codex: Start with Available Profile` | Start Codex in a terminal with an available profile. |
+| `Codex: Start with Selected Profile` | Choose an authorized profile and start Codex in a terminal. |
 | `Codex: Enable Native Integration` | Point the Codex extension at the account profiles launcher. |
 | `Codex: Disable Native Integration` | Restore the previous global Codex CLI executable setting. |
 | `Codex: Open Launcher Folder` | Reveal the installed extension folder. |
@@ -125,12 +124,6 @@ The extension asks before configuring the Codex extension's CLI executable setti
 
 | Setting | Default | Description |
 | --- | ---: | --- |
-| `codexAccountProfiles.autoSwitch` | `false` | After a confirmed exhausted-limit event and terminal turn state, switch when another account is fully available. |
-| `codexAccountProfiles.startupSelectionMode` | `2` | Standalone launches. `1` reads quotas only; `2` sends the startup probe to each account before selecting the account with the most remaining quota. |
-| `codexAccountProfiles.startupProbePrompt` | `Reply with OK.` | Prompt used once per account when startup selection mode is `2`. |
-| `codexAccountProfiles.confirmBeforeSwitch` | `true` | Ask before changing the selected profile in command flows. |
-| `codexAccountProfiles.minimumRemainingPercent` | `1` | Minimum remaining quota required for a profile to be considered available. |
-| `codexAccountProfiles.cooldownMinutes` | `10` | Minutes to avoid retrying a profile after a rate-limit failure. |
 | `codexAccountProfiles.cacheTtlSeconds` | `60` | How long cached rate-limit data may be reused. |
 | `codexAccountProfiles.accountRequestTimeoutSeconds` | `60` | Per-request account app-server timeout in seconds, from 1 to 300. Initialization has a separate 15-second limit. |
 | `codexAccountProfiles.refreshIntervalSeconds` | `60` | How often enabled account limits are refreshed in the background. |
@@ -174,7 +167,7 @@ Background token refresh is disabled by default. When enabled, the extension use
 
 ## Responsible Use
 
-This project is intended for managing local profiles that you are authorized to use. It is not intended to bypass provider policies, account limits, or terms of service. Use only accounts and organizations where you have permission to run Codex.
+This project manages local profiles that you are authorized to use. Version 0.5.7 removes quota-triggered account rotation and multi-profile startup probes. Quota errors remain with the active profile. Choosing a different profile is a manual action. It is not intended to bypass provider policies, account limits, or terms of service. Use only accounts and organizations where you have permission to run Codex.
 
 ## Development
 
@@ -195,7 +188,7 @@ npm run package
 
 The VS Code entrypoint is `src/extension.ts`. Windows x64 starts the shared JavaScript launcher through the EXE built from `native/WindowsLauncher.cs`. The EXE inherits the three standard streams, propagates the child exit code and uses a Windows Job Object to terminate descendants when it exits. VS Code supplies the official extension path on activation and on extension changes. Windows Native Integration prefers that bundled CLI so it starts with the backend shipped for the official UI. If the saved binary is unavailable at cold start, the launcher waits up to five seconds for the registry to refresh and then tries the local CLI. Reload the window if VS Code has yet to activate the updated installation. Linux and macOS use `bin/codex-account-profiles` directly.
 
-Manual validation covered installation, Native Integration, account identity synchronization, conversation history, normal message submission, profile persistence across restarts, and startup without unwanted console windows. The automated suite passed 104 tests with zero failures and one POSIX-specific test skipped. See [Windows compatibility](WINDOWS_COMPATIBILITY.md) for test scope and limits.
+Manual validation of 0.5.6 covered installation, Native Integration, account identity synchronization, conversation history, normal message submission, profile persistence across restarts, and startup without unwanted console windows. For 0.5.6, the automated suite passed 104 tests with zero failures and one POSIX-specific test skipped. The 0.5.7 candidate is pending physical acceptance. See [Windows compatibility](WINDOWS_COMPATIBILITY.md) for test scope and limits.
 
 ## Contributing
 
