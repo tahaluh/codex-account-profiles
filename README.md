@@ -79,6 +79,14 @@ npm.cmd run package -- --target win32-x64
 
 In VS Code, open **Extensions: Install from VSIX...**, select `tahaluh-codex-account-switcher-win32-x64-0.5.4.vsix`, and reload the window. This installation replaces an existing copy with the same extension ID. Use a separate VS Code user-data and extensions directory for evaluation if you need to preserve your daily installation.
 
+### Migrate from the manual Windows v2 launcher
+
+If your user-level `chatgpt.cliExecutable` points to the manually installed `codex-account-profiles-v2.exe`, reset that setting before enabling the packaged integration. Use **Preferences: Open User Settings**, search for `chatgpt.cliExecutable`, and choose **Reset Setting**. If you had a separate custom CLI setting before the manual install and want it restored on rollback, restore that original value before enabling the packaged integration.
+
+Install the VSIX, reload, and run **Codex: Enable Native Integration**. The command records the current user setting in extension storage for rollback. Reload once more and open Codex. Keep the existing VS Code user data, profile directories, and Codex home in place during the migration. If a workspace setting overrides `chatgpt.cliExecutable`, clear that override in the test workspace before enabling the user-level integration.
+
+### Rollback
+
 To roll back, first run **Codex: Disable Native Integration** and reload VS Code. The command restores the previous user-level `chatgpt.cliExecutable` value. Then install a trusted previous VSIX or choose **Install Another Version...** for the upstream extension and reload. Keep the VS Code user data directory to retain your profiles. If the command is unavailable, restore your previous user-level `chatgpt.cliExecutable` value in Settings, or reset the setting if it was previously unset.
 
 ## Getting Started
@@ -184,7 +192,7 @@ npm run test:native  # optional: installed Codex binary, synthetic history, no m
 npm run package
 ```
 
-The VS Code entrypoint is `src/extension.ts`. Windows x64 starts the shared JavaScript launcher through the EXE built from `native/WindowsLauncher.cs`. The EXE inherits the three standard streams, propagates the child exit code and uses a Windows Job Object to terminate descendants when it exits. VS Code supplies the official extension path on activation and on extension changes. Reload the window after an update if VS Code has yet to activate the new installation. Linux and macOS use `bin/codex-account-profiles` directly.
+The VS Code entrypoint is `src/extension.ts`. Windows x64 starts the shared JavaScript launcher through the EXE built from `native/WindowsLauncher.cs`. The EXE inherits the three standard streams, propagates the child exit code and uses a Windows Job Object to terminate descendants when it exits. VS Code supplies the official extension path on activation and on extension changes. Windows Native Integration prefers that bundled CLI so it starts with the backend shipped for the official UI. If the saved binary is unavailable at cold start, the launcher waits up to five seconds for the registry to refresh and then tries the local CLI. Reload the window if VS Code has yet to activate the updated installation. Linux and macOS use `bin/codex-account-profiles` directly.
 
 The Windows x64 test suite exercises synthetic account RPCs, concurrent login completion, CLI resolution, EXE startup, UTF-8 JSON-RPC, EOF, stderr, exit codes, process-tree termination and settings rollback. POSIX shell execution is skipped on Windows. Windows ARM64 and x86, native Linux/macOS runs, and a manual session with the official VS Code integration remain unverified for this build.
 

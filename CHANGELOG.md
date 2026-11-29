@@ -4,6 +4,10 @@ All notable changes to Codex Account Profiles are documented here.
 
 ## 0.5.4
 
+- Prefer the official extension's bundled CLI for Windows Native Integration. Wait briefly for the current path when the previous executable has disappeared during an update.
+- Document migration from the manual Windows v2 launcher and preserve the original CLI setting across repeated enable and disable cycles.
+- Update the development-only VSIX packager and its lockfile.
+
 - Resolve native Windows Codex executables in npm installations and in the official VS Code extension. Hide console windows for background processes and launch with literal argument vectors.
 - Build and package a Windows x64 EXE for Native Integration. Pass through standard streams and exit codes, terminate the process tree on shutdown, migrate legacy launcher paths, and restore the previous VS Code setting when disabled.
 - Refresh bundled CLI discovery when the official extension changes.
