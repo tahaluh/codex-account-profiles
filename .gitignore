@@ -1,4 +1,7 @@
 node_modules/
+.npm-cache/
+bin/windows-x64/
+dist/loginCompletion.js
 *.vsix
 *.log
 .vscode/

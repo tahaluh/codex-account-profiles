@@ -596,7 +596,11 @@ async function main() {
   mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   let registry = {};
   try { registry = JSON.parse(readFileSync(join(registryDir, "accounts.json"), "utf8")); } catch { /* Fall back to the normal Codex profile. */ }
-  if (typeof registry.cliFallback === "string" && existsSync(registry.cliFallback)) process.env.CODEX_ACCOUNT_PROFILES_FALLBACK_CLI = registry.cliFallback;
+  if (Object.hasOwn(registry, "cliFallback")) {
+    if (typeof registry.cliFallback === "string" && existsSync(registry.cliFallback)) {
+      process.env.CODEX_ACCOUNT_PROFILES_FALLBACK_CLI = registry.cliFallback;
+    } else delete process.env.CODEX_ACCOUNT_PROFILES_FALLBACK_CLI;
+  }
   let accounts = Array.isArray(registry) ? registry : (registry.accounts || []);
   accounts = accounts.filter((account) => account.enabled !== false && existsSync(account.codexHome));
   if (!accounts.length) {

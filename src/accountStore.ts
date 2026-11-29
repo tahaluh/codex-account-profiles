@@ -15,38 +15,53 @@ export interface AccountProfile {
 
 const KEY = "codexAccountProfiles.accounts";
 
+const writes = new WeakMap<vscode.Memento, Promise<unknown>>();
+
 export class AccountStore {
+
   constructor(private readonly state: vscode.Memento) {}
+
+  serialize<T>(action: () => Promise<T>): Promise<T> {
+    const next = (writes.get(this.state) ?? Promise.resolve()).then(action);
+    writes.set(this.state, next.catch(() => undefined));
+    return next;
+  }
+
+  private mutate(change: (accounts: AccountProfile[]) => AccountProfile[]): Promise<void> {
+    return this.serialize(async () => {
+      const accounts = this.all();
+      const updated = change(accounts);
+      if (updated !== accounts) await this.state.update(KEY, updated);
+    });
+  }
 
   all(): AccountProfile[] {
     return this.state.get<AccountProfile[]>(KEY, []);
   }
 
-  async save(accounts: AccountProfile[]): Promise<void> {
-    await this.state.update(KEY, accounts);
+  restoreIfEmpty(accounts: AccountProfile[]): Promise<void> {
+    return this.mutate(current => current.length ? current : accounts);
   }
 
-  async add(name: string, codexHome: string, id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`): Promise<AccountProfile> {
-    const accounts = this.all();
-    const account: AccountProfile = {
-      id,
-      name,
-      codexHome,
-      enabled: true,
-      priority: accounts.length,
-    };
-    await this.save([...accounts, account]);
-    return account;
+  addProfile(profile: Omit<AccountProfile, "priority">): Promise<AccountProfile> {
+    return this.serialize(async () => {
+      const accounts = this.all();
+      const existing = accounts.find(account => account.id === profile.id);
+      if (existing) return existing;
+      const account = { ...profile, priority: accounts.length };
+      await this.state.update(KEY, [...accounts, account]);
+      return account;
+    });
   }
 
   async markLimited(id: string): Promise<void> {
-    await this.save(this.all().map((account) =>
+    await this.mutate(accounts => accounts.map((account) =>
       account.id === id ? { ...account, lastLimitedAt: Date.now() } : account,
     ));
   }
 
   async update(id: string, changes: Partial<AccountProfile>): Promise<void> {
-    await this.save(this.all().map((account) =>
+    await this.mutate(accounts => accounts.map((account) =>
       account.id === id ? { ...account, ...changes } : account,
     ));
   }
@@ -56,15 +71,17 @@ export class AccountStore {
   }
 
   async move(id: string, direction: -1 | 1): Promise<void> {
-    const accounts = [...this.all()].sort((a, b) => a.priority - b.priority);
-    const index = accounts.findIndex((account) => account.id === id);
-    const target = index + direction;
-    if (index < 0 || target < 0 || target >= accounts.length) return;
-    [accounts[index], accounts[target]] = [accounts[target], accounts[index]];
-    await this.save(accounts.map((account, priority) => ({ ...account, priority })));
+    await this.mutate(current => {
+      const accounts = [...current].sort((a, b) => a.priority - b.priority);
+      const index = accounts.findIndex((account) => account.id === id);
+      const target = index + direction;
+      if (index < 0 || target < 0 || target >= accounts.length) return current;
+      [accounts[index], accounts[target]] = [accounts[target], accounts[index]];
+      return accounts.map((account, priority) => ({ ...account, priority }));
+    });
   }
 
   async remove(id: string): Promise<void> {
-    await this.save(this.all().filter((account) => account.id !== id));
+    await this.mutate(accounts => accounts.filter((account) => account.id !== id));
   }
 }

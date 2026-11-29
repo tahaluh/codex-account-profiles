@@ -2,7 +2,7 @@
   "name": "tahaluh-codex-account-switcher",
   "displayName": "Codex Account Profiles",
   "description": "Manage authorized Codex account profiles in VS Code while keeping chats and sessions shared.",
-  "version": "0.5.3",
+  "version": "0.5.4",
   "publisher": "tahaluh",
   "license": "MIT",
   "repository": {
@@ -152,6 +152,13 @@
           "maximum": 3600,
           "description": "How long cached rate-limit data may be reused."
         },
+        "codexAccountProfiles.accountRequestTimeoutSeconds": {
+          "type": "number",
+          "default": 60,
+          "minimum": 1,
+          "maximum": 300,
+          "description": "Time to wait for an account app-server reply after initialization."
+        },
         "codexAccountProfiles.refreshIntervalSeconds": {
           "type": "number",
           "default": 60,
@@ -207,8 +214,9 @@
   "scripts": {
     "compile": "tsc -p ./tsconfig.json",
     "watch": "tsc -watch -p ./tsconfig.json",
-    "package": "npm run compile && vsce package --no-dependencies",
-    "test": "npm run compile && node --test test/*.test.js",
+    "build:windows": "node native/build-windows.js",
+    "package": "npm run compile && npm run build:windows && vsce package --no-dependencies",
+    "test": "npm run compile && npm run build:windows && node --test test/*.test.js",
     "test:native": "node test/nativeSmoke.js"
   },
   "devDependencies": {

@@ -6,4 +6,7 @@ node_modules
 test
 *.vsix
 node_modules/**
+.npm-cache/**
+native/**
+REPORT_WINCOMPAT_RU.md
 .codex*/**
