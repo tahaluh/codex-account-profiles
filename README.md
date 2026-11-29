@@ -79,6 +79,10 @@ npm.cmd run package -- --target win32-x64
 
 In VS Code, open **Extensions: Install from VSIX...**, select `tahaluh-codex-account-switcher-win32-x64-0.5.4.vsix`, and reload the window. This installation replaces an existing copy with the same extension ID. Use a separate VS Code user-data and extensions directory for evaluation if you need to preserve your daily installation.
 
+### Slow connections and VPNs
+
+This Windows compatibility work was motivated in part by account verification timeouts observed while using Codex over a VPN. If your connection through a VPN has high latency, the longer account RPC timeout gives a slow reply time to arrive. The default is 60 seconds. To adjust it, search VS Code Settings for `codexAccountProfiles.accountRequestTimeoutSeconds`. Automated tests cover slow replies and cancellation using a synthetic app-server. Connection quality and availability depend on your network and VPN route.
+
 ### Migrate from the manual Windows v2 launcher
 
 If your user-level `chatgpt.cliExecutable` points to the manually installed `codex-account-profiles-v2.exe`, reset that setting before enabling the packaged integration. Use **Preferences: Open User Settings**, search for `chatgpt.cliExecutable`, and choose **Reset Setting**. If you had a separate custom CLI setting before the manual install and want it restored on rollback, restore that original value before enabling the packaged integration.

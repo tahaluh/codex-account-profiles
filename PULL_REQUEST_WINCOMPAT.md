@@ -1,6 +1,8 @@
 # Fix Windows Native Integration and profile verification
 
-This PR packages a Windows x64 launcher for Native Integration with the official Codex extension. It addresses the Windows launcher failure reported in [issue #1](https://github.com/tahaluh/codex-account-profiles/issues/1).
+This PR packages a Windows x64 launcher for Native Integration with the official Codex extension. Related to [issue #1](https://github.com/tahaluh/codex-account-profiles/issues/1). The reporter's exact setup still needs verification.
+
+The work was motivated in part by account verification timing out on a VPN connection. The configurable account RPC timeout gives slow responses more time on high-latency connections, including some VPN routes. The tests simulate slow app-server responses and cancellation.
 
 ## Changes
 

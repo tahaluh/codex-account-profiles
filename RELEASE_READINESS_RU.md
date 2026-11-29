@@ -12,7 +12,7 @@
 | Проверка | Результат |
 | --- | --- |
 | Полный Windows x64 набор на Node.js 24.14.1 | 99 прошли, 0 упали, 1 POSIX-тест пропущен. Проверены приоритет CLI, недоступный старый путь, последовательный откат и принудительное завершение дерева процессов. |
-| Независимый Linux x64 прогон на Node.js 22, коммит `1e55591` | 13 прошли, 0 упали, 2 Windows-теста пропущены. Результат относится к предшествующей версии. |
+| Независимый Linux x64 прогон на Node.js 22, коммит `d9082d9` | 13 прошли, 0 упали, 2 Windows-теста пропущены. Результат относится к предшествующей версии. |
 | Установка и активация в изолированном VS Code | Проверены замена VSIX с тем же ID, миграция с ручного override, Native Integration и откат пользовательской настройки. |
 | Официальный Codex в изолированном VS Code | Выполнена команда открытия боковой панели и получен ответ `initialize`. Проверен холодный старт с недоступным сохранённым путём. Дерево процессов подтвердило запуск текущего встроенного CLI через EXE из VSIX. В журнале запуска не обнаружено `EINVAL`. Синтетические файлы профиля и истории сохранились. |
 | VSIX | 47 записей. Манифест `0.5.4` для `win32-x64`, исходный extension ID, GUI-исполняемый файл PE x64. Содержимое `bin` и `dist` совпадает по SHA-256 с локальной сборкой. Архив исключает пользовательские данные и зависимости разработки. |
@@ -54,10 +54,11 @@ code.cmd --user-data-dir $userData --extensions-dir $extensions --new-window (Jo
 
 ## GitHub
 
-- `b6db5c0` — fix: prefer the bundled Codex CLI for Windows native integration
-- `d5163cc` — build: update the VSIX packaging toolchain
-- `99f13dc` — fix: persist the native CLI override backup atomically
-- Документация RC оформлена отдельным коммитом `docs: prepare the Windows compatibility release candidate`.
+- `d9d3fe0` — fix: prefer the bundled Codex CLI for Windows native integration
+- `58d7d8a` — build: update the VSIX packaging toolchain
+- `56384c6` — fix: persist the native CLI override backup atomically
+- `fc2d755` — docs: prepare the Windows compatibility release candidate.
+- README, PR и Release Notes описывают случай задержки на подключении через VPN и настройку тайм-аута. Опубликованная документация обновлена отдельно от ранее проверенного VSIX.
 
 Ветка `fix/windows-compatibility` и материалы готовы к ревью перед push и открытием PR. Предлагаемый тег `v0.5.4-winfix.1`, название **Windows Compatibility — 0.5.4**. Начальный статус **Pre-release** до ручной GUI-проверки. Push, создание PR, публикация и замена рабочей установки требуют подтверждения владельца.
 

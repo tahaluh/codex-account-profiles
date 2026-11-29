@@ -2,7 +2,7 @@
 
 Proposed tag `v0.5.4-winfix.1`. Mark the GitHub release as **Pre-release** while visual Windows checks are pending.
 
-This is an independent Windows x64 build of Codex Account Profiles. It retains the upstream extension ID for profile compatibility. Installing the VSIX replaces an installed extension with the same ID in the selected VS Code instance.
+This is an independent, unofficial Windows x64 build of Codex Account Profiles. It retains the upstream extension ID for profile compatibility. Installing the VSIX replaces an installed extension with the same ID in the selected VS Code instance.
 
 ## Changes
 
@@ -12,6 +12,10 @@ This is an independent Windows x64 build of Codex Account Profiles. It retains t
 - Give account requests a configurable 60-second default timeout and cancel outstanding requests when verification is interrupted.
 - Serialize account verification and profile registration. Preserve an already saved profile if the launcher registry refresh fails.
 - Document migration from the manual v2 launcher and preserve the original Codex CLI setting across repeated enable and disable cycles.
+
+## Using Codex over a VPN
+
+Account verification timeouts observed on a VPN connection helped motivate this release. On a high-latency connection, `codexAccountProfiles.accountRequestTimeoutSeconds` gives account replies up to 60 seconds by default. Adjust it in VS Code Settings if replies are still timing out. Validation used a synthetic app-server to test slow responses and cancellation. Network and VPN routing still determine service availability.
 
 ## Install or roll back
 
