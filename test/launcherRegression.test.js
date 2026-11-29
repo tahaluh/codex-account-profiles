@@ -5,6 +5,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { createInterface } = require("node:readline");
 const test = require("node:test");
+const { writeFakeCodex, fakeCodexEnv } = require("./fakeCodex");
 const { runtimeDataDir } = require("../bin/data-dir");
 
 const launcher = path.resolve(__dirname, "../bin/codex-account-profiles");
@@ -35,7 +36,7 @@ async function fixture(t, extraEnv = {}) {
   }
   await fs.writeFile(path.join(shared, "auth.json"), '{"untouched":true}');
   await fs.writeFile(path.join(data, "accounts.json"), JSON.stringify({ accounts }));
-  await fs.writeFile(path.join(bin, "codex"), `#!/usr/bin/env node
+  await writeFakeCodex(bin, `#!/usr/bin/env node
 const fs = require('node:fs');
 const path = require('node:path');
 const home = process.env.CODEX_HOME;
@@ -81,9 +82,9 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', (l
   send({method:'turn/completed',params:{threadId:m.params.threadId,turn:{id:'t1',status:'completed'}}});
  }
 });
-`, { mode: 0o755 });
+`);
   const launch = async (instance, account = "first", args = ["app-server"]) => {
-    const env = { ...process.env, PATH: bin + path.delimiter + process.env.PATH,
+    const env = { ...fakeCodexEnv(bin),
       CODEX_SHARED_HOME: shared, CODEX_ACCOUNT_PROFILES_DATA: data,
       CODEX_ACCOUNT_PROFILES_INSTANCE: instance, CODEX_ACCOUNT_PROFILES_ACCOUNT_ID: account,
       TEST_ROOT: root, ...extraEnv };

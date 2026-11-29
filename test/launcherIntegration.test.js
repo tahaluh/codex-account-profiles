@@ -4,6 +4,7 @@ const { promises: fs } = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
+const { writeFakeCodex, fakeCodexEnv } = require("./fakeCodex");
 
 const launcher = path.resolve(__dirname, "..", "bin", "codex-account-profiles");
 
@@ -29,8 +30,7 @@ test("launcher ignores assistant limit text and switches after a structured comp
     ],
   }));
 
-  const fakeCodex = path.join(fakeBin, "codex");
-  await fs.writeFile(fakeCodex, `#!/usr/bin/env node
+  await writeFakeCodex(fakeBin, `#!/usr/bin/env node
 const fs = require("node:fs");
 const readline = require("node:readline");
 const path = require("node:path");
@@ -47,14 +47,23 @@ function profile() {
 }
 const proxyBackend = process.argv.some((arg) => arg.startsWith("sqlite_home="));
 if (process.env.ELECTRON_RUN_AS_NODE) fs.writeFileSync(process.env.FAKE_ELECTRON_ENV, "leaked");
-if (proxyBackend && profile() === "first") {
-  process.on("SIGTERM", () => setTimeout(() => {
-    fs.writeFileSync(process.env.FAKE_FIRST_EXITED, "done");
-    process.exit(0);
-  }, 150));
+if (proxyBackend && profile() === "first" && !fs.existsSync(process.env.FAKE_FIRST_PID)) {
+  fs.writeFileSync(process.env.FAKE_FIRST_PID, String(process.pid));
+  if (process.platform !== "win32") {
+    process.on("SIGTERM", () => setTimeout(() => {
+      fs.writeFileSync(process.env.FAKE_FIRST_EXITED, "done");
+      process.exit(0);
+    }, 150));
+  }
 }
-if (proxyBackend && profile() !== "first" && !fs.existsSync(process.env.FAKE_FIRST_EXITED)) {
-  fs.writeFileSync(process.env.FAKE_OVERLAP, "started before first exited");
+if (proxyBackend && profile() !== "first") {
+  const first = Number(fs.readFileSync(process.env.FAKE_FIRST_PID, "utf8"));
+  try {
+    process.kill(first, 0);
+    fs.writeFileSync(process.env.FAKE_OVERLAP, "started before first exited");
+  } catch (error) {
+    if (error.code !== "ESRCH") throw error;
+  }
 }
 const rl = readline.createInterface({ input: process.stdin });
 rl.on("line", (line) => {
@@ -85,15 +94,26 @@ rl.on("line", (line) => {
     process.stdout.write(JSON.stringify({ id: message.id, result: { profile: profile() } }) + "\\n");
   }
 });
-`, { mode: 0o755 });
+`);
 
-  const child = spawn(process.execPath, [launcher, "app-server"], {
+  let command = process.execPath;
+  let args = [launcher, "app-server"];
+  if (process.platform === "win32" && process.arch === "x64") {
+    const bin = path.join(dataDir, "bin");
+    await fs.cp(path.dirname(launcher), bin, { recursive: true });
+    command = path.join(bin, "windows-x64", "fixture", "codex-account-profiles.exe");
+    await fs.mkdir(path.dirname(command), { recursive: true });
+    await fs.rename(path.join(bin, "windows-x64", path.basename(command)), command);
+    await fs.writeFile(path.join(bin, "windows-runtime.txt"), process.env.CODEX_TEST_ELECTRON_EXECUTABLE || process.execPath);
+    args = ["app-server"];
+  }
+  const child = spawn(command, args, {
     env: {
-      ...process.env,
-      PATH: `${fakeBin}${path.delimiter}${process.env.PATH || ""}`,
+      ...fakeCodexEnv(fakeBin),
       CODEX_ACCOUNT_PROFILES_DATA: dataDir,
       CODEX_SHARED_HOME: sharedHome,
       FAKE_SHARED_HOME: sharedHome,
+      FAKE_FIRST_PID: path.join(root, "first-pid"),
       FAKE_FIRST_EXITED: path.join(root, "first-exited"),
       FAKE_OVERLAP: path.join(root, "backend-overlap"),
       FAKE_CRASHED: path.join(root, "backend-crashed"),
@@ -106,7 +126,14 @@ rl.on("line", (line) => {
   const output = [];
   child.stderr.on("data", (chunk) => errors.push(chunk.toString()));
   child.stdout.on("data", (chunk) => output.push(chunk.toString()));
-  t.after(() => child.kill("SIGTERM"));
+  const exited = new Promise((resolve, reject) => {
+    child.once("close", code => resolve(code));
+    child.once("error", reject);
+  });
+  t.after(async () => {
+    child.kill("SIGTERM");
+    await exited.catch(() => undefined);
+  });
 
   child.stdin.write(JSON.stringify({ id: 1, method: "initialize", params: {} }) + "\n");
   await waitFor(async () => (await currentAccount(dataDir)) === "first", 3000, errors);
@@ -119,7 +146,9 @@ rl.on("line", (line) => {
 
   child.stdin.write(JSON.stringify({ method: "turn/start", params: { scenario: "limit" } }) + "\n");
   await waitFor(async () => (await currentAccount(dataDir)) === "second", 5000, errors);
-  await fs.access(path.join(root, "first-exited"));
+  const retiredPid = Number(await fs.readFile(path.join(root, "first-pid"), "utf8"));
+  assert.throws(() => process.kill(retiredPid, 0), { code: "ESRCH" });
+  if (process.platform !== "win32") await fs.access(path.join(root, "first-exited"));
   await assert.rejects(fs.access(path.join(root, "backend-overlap")));
 
   const firstBackendPid = await fs.readFile(path.join(dataDir, "codex.pid"), "utf8");
@@ -145,6 +174,7 @@ rl.on("line", (line) => {
   child.stdin.write(JSON.stringify({ method: "test/complete" }) + "\n");
   await waitFor(async () => (await currentAccount(dataDir)) === "third", 5000, errors);
   child.stdin.end();
+  assert.equal(await exited, 0, errors.join(""));
 });
 
 async function currentAccount(dataDir) {

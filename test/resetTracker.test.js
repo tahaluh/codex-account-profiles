@@ -43,5 +43,7 @@ test("history survives reopening and simultaneous window polls do not duplicate 
   const history = await readResetHistory(account);
   assert.equal(history.events.length, 1);
   assert.equal(history.checkedAt, 3000000);
-  assert.equal((await fs.stat(path.join(home, "profile-reset-history.json"))).mode & 0o777, 0o600);
+  if (process.platform !== "win32") {
+    assert.equal((await fs.stat(path.join(home, "profile-reset-history.json"))).mode & 0o777, 0o600);
+  }
 });
