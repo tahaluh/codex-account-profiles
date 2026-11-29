@@ -2,6 +2,11 @@
 
 All notable changes to Codex Account Profiles are documented here.
 
+## 0.5.5
+
+- Attribute Windows Native Integration to the VS Code extension host across the native launcher. Keep live runtime files and switch requests isolated by window and launcher session.
+- Restore the workspace's selected profile on startup and show selection, switching, errors and confirmed activity separately. Verify profile authorization using the running backend's account RPC and notify the Codex UI when a switch completes.
+
 ## 0.5.4
 
 - Prefer the official extension's bundled CLI for Windows Native Integration. Wait briefly for the current path when the previous executable has disappeared during an update.

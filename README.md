@@ -77,7 +77,11 @@ npm.cmd test
 npm.cmd run package -- --target win32-x64
 ```
 
-In VS Code, open **Extensions: Install from VSIX...**, select `tahaluh-codex-account-switcher-win32-x64-0.5.4.vsix`, and reload the window. This installation replaces an existing copy with the same extension ID. Use a separate VS Code user-data and extensions directory for evaluation if you need to preserve your daily installation.
+In VS Code, open **Extensions: Install from VSIX...**, select `tahaluh-codex-account-switcher-win32-x64-0.5.5.vsix`, and reload the window. This installation replaces an existing copy with the same extension ID. Use a separate VS Code user-data and extensions directory for evaluation if you need to preserve your daily installation.
+
+### Upgrade from 0.5.4
+
+Install the 0.5.5 VSIX in the same VS Code profile, then reload the window. If Codex started while the extension was replacing its launcher, reload again after the launcher-path notification. Choose the desired account once in each workspace and wait for **Current** in Codex Profiles. A new empty window may need its own selection. 0.5.5 verifies the running backend before labeling a profile as current. Profile directories, conversation history and the VS Code user-data directory should be kept in place.
 
 ### Slow connections and VPNs
 
