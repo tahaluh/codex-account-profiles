@@ -2,6 +2,11 @@
 
 All notable changes to Codex Account Profiles are documented here.
 
+## 0.5.6
+
+- Keep startup quota probes out of the official Codex app-server handshake. Native Integration starts with the workspace selection or the first enabled profile when no selection exists.
+- Forward the client's initial RPC handshake without adding an account request or replacing its `initialized` notification. Confirm the profile from the client's account response.
+
 ## 0.5.5
 
 - Attribute Windows Native Integration to the VS Code extension host across the native launcher. Keep live runtime files and switch requests isolated by window and launcher session.

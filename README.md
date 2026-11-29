@@ -77,11 +77,11 @@ npm.cmd test
 npm.cmd run package -- --target win32-x64
 ```
 
-In VS Code, open **Extensions: Install from VSIX...**, select `tahaluh-codex-account-switcher-win32-x64-0.5.5.vsix`, and reload the window. This installation replaces an existing copy with the same extension ID. Use a separate VS Code user-data and extensions directory for evaluation if you need to preserve your daily installation.
+In VS Code, open **Extensions: Install from VSIX...**, select `tahaluh-codex-account-switcher-win32-x64-0.5.6.vsix`, and reload the window. This installation replaces an existing copy with the same extension ID. Use a separate VS Code user-data and extensions directory for evaluation if you need to preserve your daily installation.
 
-### Upgrade from 0.5.4
+### Upgrade from 0.5.4 or 0.5.5
 
-Install the 0.5.5 VSIX in the same VS Code profile, then reload the window. If Codex started while the extension was replacing its launcher, reload again after the launcher-path notification. Choose the desired account once in each workspace and wait for **Current** in Codex Profiles. A new empty window may need its own selection. 0.5.5 verifies the running backend before labeling a profile as current. Profile directories, conversation history and the VS Code user-data directory should be kept in place.
+Install the 0.5.6 VSIX in the same VS Code profile, then reload the window. If Codex started while the extension was replacing its launcher, reload again after the launcher-path notification. Choose the desired account once in each workspace and wait for **Current** in Codex Profiles. A new empty window may need its own selection. 0.5.6 verifies the running backend before labeling a profile as current. Profile directories, conversation history and the VS Code user-data directory should be kept in place.
 
 ### Slow connections and VPNs
 
@@ -133,7 +133,7 @@ The extension asks before configuring the Codex extension's CLI executable setti
 | Setting | Default | Description |
 | --- | ---: | --- |
 | `codexAccountProfiles.autoSwitch` | `false` | After a confirmed exhausted-limit event and terminal turn state, switch when another account is fully available. |
-| `codexAccountProfiles.startupSelectionMode` | `2` | `1` reads quotas only; `2` sends the startup probe to each account before selecting the account with the most remaining quota. |
+| `codexAccountProfiles.startupSelectionMode` | `2` | Standalone launches. `1` reads quotas only; `2` sends the startup probe to each account before selecting the account with the most remaining quota. |
 | `codexAccountProfiles.startupProbePrompt` | `Reply with OK.` | Prompt used once per account when startup selection mode is `2`. |
 | `codexAccountProfiles.confirmBeforeSwitch` | `true` | Ask before changing the selected profile in command flows. |
 | `codexAccountProfiles.minimumRemainingPercent` | `1` | Minimum remaining quota required for a profile to be considered available. |
