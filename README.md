@@ -1,4 +1,4 @@
-# Codex Account Profiles - Live Switch
+# Codex Account Profiles
 
 [![Visual Studio Marketplace](https://img.shields.io/visual-studio-marketplace/v/tahaluh.tahaluh-codex-account-switcher?label=VS%20Marketplace)](https://marketplace.visualstudio.com/items?itemName=tahaluh.tahaluh-codex-account-switcher)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -61,23 +61,16 @@ In the upcoming resets view, use **Export calendar (.ics)** to save a file you c
 
 ## Installation
 
-Install from the Visual Studio Marketplace:
+**Tested on Windows 10 and Windows 11 (x64).**
 
-https://marketplace.visualstudio.com/items?itemName=tahaluh.tahaluh-codex-account-switcher
+This independent fork of [Codex Account Profiles](https://github.com/tahaluh/codex-account-profiles) provides a native Windows launcher, bundled CLI discovery, process-tree cleanup, and reliable profile verification and startup. The Marketplace listing above belongs to the upstream project.
 
-The Windows compatibility build is an independent fork build for local testing. It preserves the upstream extension ID for upgrade and rollback compatibility. It has no Marketplace release from the fork and is unaffiliated with OpenAI.
+1. Install the official OpenAI Codex extension.
+2. Download the Windows x64 VSIX from the [fork releases page](https://github.com/dsm2201/codex-account-profiles/releases).
+3. Choose **Extensions: Install from VSIX...** in VS Code, select the package, and reload the window. The fork retains the upstream extension ID, so installation replaces the copy with that ID in the chosen VS Code instance.
+4. For Native Integration, run **Codex: Enable Native Integration**, reload the window, and open Codex.
 
-### Windows x64 VSIX
-
-Build on Windows x64 with Node.js 22 or newer and the Windows .NET Framework x64 C# compiler. The package includes the launcher. Installing a built VSIX requires neither a compiler nor Visual Studio.
-
-```powershell
-npm.cmd ci
-npm.cmd test
-npm.cmd run package -- --target win32-x64
-```
-
-In VS Code, open **Extensions: Install from VSIX...**, select `tahaluh-codex-account-switcher-win32-x64-0.5.6.vsix`, and reload the window. This installation replaces an existing copy with the same extension ID. Use a separate VS Code user-data and extensions directory for evaluation if you need to preserve your daily installation.
+The VSIX includes the launcher. Native Integration uses the CLI bundled with a supported official Codex extension. The C# compiler is required only when building from source.
 
 ### Upgrade from 0.5.4 or 0.5.5
 
@@ -171,7 +164,7 @@ When Codex is launched through this extension's launcher:
 
 An empty or closed tab without a saved rollout no longer cancels the whole switch. Missing conversations are deferred until used; empty sessions are recreated on demand with their original client identity. A conversation with accepted user turns is never replaced by an empty session. If its history is unavailable, the request reports an error and asks you to reopen it from history. Pre-existing account-local conversation/configuration paths are preserved as `.before-shared-*` backups when shared links are first installed. Different windows can use separate conversations concurrently; Codex's own writer lock still protects a conversation already open elsewhere.
 
-The profile view distinguishes waiting for the current response from switching accounts. Each switch carries a unique request ID; stale results cannot complete a newer request. A disconnected launcher or a stalled switch clears pending with an actionable message. If Codex is closed, the choice is saved for its next session. After upgrading from 0.3.17, reload the VS Code window once so the running launcher adopts the new protocol.
+The profile view distinguishes waiting for the current response from switching accounts. Each switch carries a unique request ID; stale results cannot complete a newer request. A disconnected launcher or a stalled switch clears pending with an actionable message. If Codex is closed, the choice is saved for its next session.
 
 These account profiles manage authentication homes. Codex CLI `--profile` configuration layers are a separate feature.
 
@@ -189,7 +182,7 @@ Requirements:
 
 - Node.js 22 or newer
 - VS Code 1.96 or newer
-- The Codex CLI available as `codex`
+- The Windows .NET Framework x64 C# compiler when building on Windows
 
 Local workflow:
 
@@ -202,7 +195,7 @@ npm run package
 
 The VS Code entrypoint is `src/extension.ts`. Windows x64 starts the shared JavaScript launcher through the EXE built from `native/WindowsLauncher.cs`. The EXE inherits the three standard streams, propagates the child exit code and uses a Windows Job Object to terminate descendants when it exits. VS Code supplies the official extension path on activation and on extension changes. Windows Native Integration prefers that bundled CLI so it starts with the backend shipped for the official UI. If the saved binary is unavailable at cold start, the launcher waits up to five seconds for the registry to refresh and then tries the local CLI. Reload the window if VS Code has yet to activate the updated installation. Linux and macOS use `bin/codex-account-profiles` directly.
 
-The Windows x64 test suite exercises synthetic account RPCs, concurrent login completion, CLI resolution, EXE startup, UTF-8 JSON-RPC, EOF, stderr, exit codes, process-tree termination and settings rollback. POSIX shell execution is skipped on Windows. Windows ARM64 and x86, native Linux/macOS runs, and a manual session with the official VS Code integration remain unverified for this build.
+Manual validation covered installation, Native Integration, account identity synchronization, conversation history, normal message submission, profile persistence across restarts, and startup without unwanted console windows. The automated suite passed 104 tests with zero failures and one POSIX-specific test skipped. See [Windows compatibility](WINDOWS_COMPATIBILITY.md) for test scope and limits.
 
 ## Contributing
 

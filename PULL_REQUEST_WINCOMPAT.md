@@ -1,23 +1,13 @@
 # Fix Windows Native Integration and profile verification
 
-This PR packages a Windows x64 launcher for Native Integration with the official Codex extension. Related to [issue #1](https://github.com/tahaluh/codex-account-profiles/issues/1). The reporter's exact setup still needs verification.
+**Tested on Windows 10 and Windows 11 (x64).**
 
-The work was motivated in part by account verification timing out on a VPN connection. The configurable account RPC timeout gives slow responses more time on high-latency connections, including some VPN routes. The tests simulate slow app-server responses and cancellation.
+This change packages a native Windows EXE for Codex Account Profiles, resolves the official bundled CLI, hides console windows, and cleans up the process tree. It adds configurable account RPC deadlines, serializes login verification, and keeps launcher state attached to its VS Code window. The profile view confirms the active account from the backend response.
 
-## Changes
+The initial RPC handshake follows client ordering. Native Integration launches the selected profile without waiting for startup probes, so configuration, history, and the composer can load promptly. In isolated tests with simulated high network latency, the problematic 0.5.5 startup took about 33.7 seconds and reproduced a manager storage error. The corrected 0.5.6 startup took about 1.1–1.3 seconds in the test environment. Startup times vary by system and connection.
 
-- Launch the existing JavaScript proxy through a Windows EXE. Use Windows argument quoting, inherit the standard streams, propagate the exit code and use a Job Object to clean up descendants.
-- Prefer the official extension's bundled CLI for Native Integration. Refresh the path through the VS Code extension API and wait briefly at cold start if an update removed the previously registered executable. Standalone flows retain their native npm CLI preference.
-- Give account RPCs a configurable timeout and a separate initialization deadline. Cancel child processes when verification is interrupted.
-- Share profile verification across polling and terminal closure, finalize once, and preserve registered profiles if the launcher registry refresh fails.
-- Preserve the existing extension ID. Store the previous user-level CLI setting atomically so repeated enable and disable cycles restore it. Document migration from the manual Windows v2 launcher.
-- Update the development-only VSIX packager and resolve the existing high-severity audit findings in the dependency tree.
+Manual validation on two physical computers covered VSIX installation, Native Integration, account identity synchronization, conversation history, ordinary message submission, profile persistence after restarting VS Code, and the absence of unwanted console windows. The automated suite passed 104 tests with zero failures and one POSIX-specific test skipped.
 
-## Validation
+The optional upstream quota-triggered account switching and standalone startup probes are outside the scope of this fix. The build-tool audit reported two moderate entries tied to one `minimatch` advisory. The production-only npm audit returned zero findings. Windows ARM64 and x86, full Linux and macOS compatibility for this release, and future official Codex versions remain unverified.
 
-- Windows x64 and Node.js 24.14.1. 99 tests passed, with one POSIX shell test skipped.
-- Independent Linux review with Node.js 22 on the preceding revision. 13 tests passed and two Windows-only tests were skipped.
-- Installed and activated the VSIX in a separate VS Code user-data and extensions directory with synthetic Codex homes. The official extension opened its sidebar and initialized its app-server after the previous CLI path was made unavailable. Verified the process tree from the packaged launcher to the current bundled CLI, settings rollback, and retention of the synthetic profile and history files.
-- Verified the Windows x64 VSIX manifest and packaged runtime files. Visual Windows startup and signed-in UI checks remain open.
-
-The residual audit entries are moderate and both refer to the same `minimatch` advisory in the development-only packaging toolchain. The production-only audit reported zero findings.
+Related to [upstream issue #1](https://github.com/tahaluh/codex-account-profiles/issues/1). The reporter's setup has not been independently verified.

@@ -4,6 +4,8 @@ All notable changes to Codex Account Profiles are documented here.
 
 ## 0.5.6
 
+**Tested on Windows 10 and Windows 11 (x64).** Manual validation covered installation, Native Integration, account identity, history, message submission, restart persistence, and console window suppression. The automated suite passed 104 tests with zero failures and one POSIX-specific test skipped.
+
 - Keep startup quota probes out of the official Codex app-server handshake. Native Integration starts with the workspace selection or the first enabled profile when no selection exists.
 - Forward the client's initial RPC handshake without adding an account request or replacing its `initialized` notification. Confirm the profile from the client's account response.
 
