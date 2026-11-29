@@ -9,4 +9,8 @@ node_modules/**
 .npm-cache/**
 native/**
 REPORT_WINCOMPAT_RU.md
+RELEASE_READINESS_RU.md
+RELEASE_NOTES_WINCOMPAT.md
+PULL_REQUEST_WINCOMPAT.md
+*.zip
 .codex*/**
