@@ -16,6 +16,11 @@ function resolveCodexInvocation(args, env = process.env, options = {}) {
     return { command: !hasCommand && fallback && exists(fallback) ? fallback : "codex", args, env: childEnv };
   }
 
+  const bundled = fallback && path.win32.isAbsolute(fallback) && /\.exe$/i.test(fallback) && exists(fallback);
+  if (env.CODEX_ACCOUNT_PROFILES_NATIVE_INTEGRATION === "1" && bundled) {
+    return { command: fallback, args, env: childEnv };
+  }
+
   const arch = options.arch || process.arch;
   const target = { x64: "x86_64-pc-windows-msvc", arm64: "aarch64-pc-windows-msvc" }[arch];
   const join = path.win32.join;
@@ -47,7 +52,7 @@ function resolveCodexInvocation(args, env = process.env, options = {}) {
     const entrypoint = join(root, "bin", "codex.js");
     if (!script && exists(entrypoint)) script = entrypoint;
   }
-  if (fallback && path.win32.isAbsolute(fallback) && /\.exe$/i.test(fallback) && exists(fallback)) {
+  if (bundled) {
     return { command: fallback, args, env: childEnv };
   }
   if (script) {

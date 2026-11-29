@@ -31,6 +31,17 @@ test("current official EXE outranks npm bootstrap and a broken npm shim does not
   assert.throws(() => resolveCodexInvocation([], { Path: root }, { ...options, exists: file => file === shim }), /launcher found/);
 });
 
+test("Windows Native Integration prefers the bundled CLI over a native npm CLI", () => {
+  const official = "C:\\VS Code\\openai.chatgpt-current\\bin\\windows-x86_64\\codex.exe";
+  const npm = "C:\\tools\\codex.exe";
+  const env = { Path: "C:\\tools", CODEX_ACCOUNT_PROFILES_FALLBACK_CLI: official };
+  const options = { platform: "win32", exists: file => [official, npm].includes(file) };
+  assert.equal(resolveCodexInvocation([], env, options).command, npm);
+  const nativeEnv = { ...env, CODEX_ACCOUNT_PROFILES_NATIVE_INTEGRATION: "1" };
+  assert.equal(resolveCodexInvocation([], nativeEnv, options).command, official);
+  assert.equal(resolveCodexInvocation([], nativeEnv, { ...options, exists: file => file === npm }).command, npm);
+});
+
 test("spawn is shell-free and hides Windows console windows", (t) => {
   const childProcess = require("node:child_process");
   const spawn = t.mock.method(childProcess, "spawn", () => undefined);

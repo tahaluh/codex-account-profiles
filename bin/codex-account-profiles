@@ -13,6 +13,7 @@ const { createTurnLifecycle } = require("./turn-lifecycle");
 const { createConversationState, isMissingRollout } = require("./conversation-state");
 const { isConfirmedRateLimitDiagnostic, isConfirmedRateLimitMessage } = require("./proxy-policy");
 const { resolveDataDir, runtimeDataDir } = require("./data-dir");
+const { readNativeRegistry } = require("./native-registry");
 
 // VS Code's Electron executable can run this script as Node during login.
 // Do not leak that mode to Codex or to the browser it opens for authentication.
@@ -594,8 +595,8 @@ async function main() {
   const registryDir = resolveDataDir();
   const dataDir = runtimeDataDir(registryDir);
   mkdirSync(dataDir, { recursive: true, mode: 0o700 });
-  let registry = {};
-  try { registry = JSON.parse(readFileSync(join(registryDir, "accounts.json"), "utf8")); } catch { /* Fall back to the normal Codex profile. */ }
+  const nativeAppServer = process.env.CODEX_ACCOUNT_PROFILES_NATIVE_INTEGRATION === "1" && args.includes("app-server");
+  const registry = await readNativeRegistry(registryDir, { waitMs: nativeAppServer ? 5000 : 0 });
   if (Object.hasOwn(registry, "cliFallback")) {
     if (typeof registry.cliFallback === "string" && existsSync(registry.cliFallback)) {
       process.env.CODEX_ACCOUNT_PROFILES_FALLBACK_CLI = registry.cliFallback;

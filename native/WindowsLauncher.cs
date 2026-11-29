@@ -26,6 +26,7 @@ internal static class WindowsLauncher
                 throw new InvalidOperationException("The Codex launcher runtime is unavailable. Reload VS Code or enable Native Integration again.");
 
             Environment.SetEnvironmentVariable("ELECTRON_RUN_AS_NODE", "1");
+            Environment.SetEnvironmentVariable("CODEX_ACCOUNT_PROFILES_NATIVE_INTEGRATION", "1");
             Environment.SetEnvironmentVariable("CODEX_ACCOUNT_PROFILES_DATA", Directory.GetParent(bin).FullName);
             var commandLine = new StringBuilder(Quote(executable)).Append(' ').Append(Quote(script));
             foreach (string argument in arguments) commandLine.Append(' ').Append(Quote(argument));
