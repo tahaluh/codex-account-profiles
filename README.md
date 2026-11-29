@@ -65,13 +65,21 @@ Install from the Visual Studio Marketplace:
 
 https://marketplace.visualstudio.com/items?itemName=tahaluh.tahaluh-codex-account-switcher
 
-Or install a local VSIX build:
+The Windows compatibility build is an independent fork build for local testing. It preserves the upstream extension ID for upgrade and rollback compatibility. It has no Marketplace release from the fork and is unaffiliated with OpenAI.
 
-```bash
-npm install
-npm run package
-code --install-extension tahaluh-codex-account-switcher-0.5.3.vsix
+### Windows x64 VSIX
+
+Build on Windows x64 with Node.js 22 or newer and the Windows .NET Framework x64 C# compiler. The package includes the launcher. Installing a built VSIX requires neither a compiler nor Visual Studio.
+
+```powershell
+npm.cmd ci
+npm.cmd test
+npm.cmd run package -- --target win32-x64
 ```
+
+In VS Code, open **Extensions: Install from VSIX...**, select `tahaluh-codex-account-switcher-win32-x64-0.5.4.vsix`, and reload the window. This installation replaces an existing copy with the same extension ID. Use a separate VS Code user-data and extensions directory for evaluation if you need to preserve your daily installation.
+
+To roll back, first run **Codex: Disable Native Integration** and reload VS Code. The command restores the previous user-level `chatgpt.cliExecutable` value. Then install a trusted previous VSIX or choose **Install Another Version...** for the upstream extension and reload. Keep the VS Code user data directory to retain your profiles. If the command is unavailable, restore your previous user-level `chatgpt.cliExecutable` value in Settings, or reset the setting if it was previously unset.
 
 ## Getting Started
 
@@ -115,6 +123,7 @@ The extension asks before configuring the Codex extension's CLI executable setti
 | `codexAccountProfiles.minimumRemainingPercent` | `1` | Minimum remaining quota required for a profile to be considered available. |
 | `codexAccountProfiles.cooldownMinutes` | `10` | Minutes to avoid retrying a profile after a rate-limit failure. |
 | `codexAccountProfiles.cacheTtlSeconds` | `60` | How long cached rate-limit data may be reused. |
+| `codexAccountProfiles.accountRequestTimeoutSeconds` | `60` | Per-request account app-server timeout in seconds, from 1 to 300. Initialization has a separate 15-second limit. |
 | `codexAccountProfiles.refreshIntervalSeconds` | `60` | How often enabled account limits are refreshed in the background. |
 | `codexAccountProfiles.showStatusBar` | `true` | Show the active Codex account and cached quota in the status bar. |
 | `codexAccountProfiles.notifyQuotaRenewed` | `true` | Notify once when a new account-local quota renewal is observed. |
@@ -129,7 +138,7 @@ Install the same current version of Codex Account Profiles and the official Code
 
 The import summary distinguishes verified accounts, profiles needing **Re-authenticate**, unverified profiles (such as a missing CLI or connection failure), existing duplicates, invalid credentials, and failed writes. Imported accounts receive new destination-local directories. Existing credentials are never overwritten by reimporting an older backup. Use **Refresh** to recheck an existing/imported profile after correcting installation or connectivity problems.
 
-On supported official-extension installations, this extension can use the bundled Codex binary if the separate `codex` command is absent. Windows uses a `.cmd` native launcher and a shell-free npm CLI entrypoint when available. If the official extension does not include a compatible binary and no CLI is installed, install `@openai/codex` on that computer and reload VS Code. Windows file sharing avoids file symlink privileges, using hard links or copy fallback for user files and directory junctions for conversation folders.
+On Windows, the extension can run the native Codex executable from a global npm installation or use the official extension's bundled binary. It prefers those executables over the legacy npm JavaScript entrypoint. If neither a compatible bundled binary nor a usable CLI installation is available, install `@openai/codex` and reload VS Code. Windows profile homes use hard links or copy fallback for user files and directory junctions for conversation folders.
 
 Exports list profiles skipped because no usable `auth.json` was found; they no longer silently produce an empty backup. Encrypted backups are still compatible with previous versions. Re-authentication is verified only after credentials actually change and Codex can read account quotas. Keep the profile and use **Re-authenticate** if transferred credentials have expired or been revoked; reimporting the same snapshot cannot renew them.
 
@@ -169,14 +178,15 @@ Requirements:
 Local workflow:
 
 ```bash
-npm install
-npm run compile
+npm ci
 npm test
 npm run test:native  # optional: installed Codex binary, synthetic history, no model prompts
 npm run package
 ```
 
-The extension entrypoint is `src/extension.ts`. The launcher used by the Codex integration is `bin/codex-account-profiles`.
+The VS Code entrypoint is `src/extension.ts`. Windows x64 starts the shared JavaScript launcher through the EXE built from `native/WindowsLauncher.cs`. The EXE inherits the three standard streams, propagates the child exit code and uses a Windows Job Object to terminate descendants when it exits. VS Code supplies the official extension path on activation and on extension changes. Reload the window after an update if VS Code has yet to activate the new installation. Linux and macOS use `bin/codex-account-profiles` directly.
+
+The Windows x64 test suite exercises synthetic account RPCs, concurrent login completion, CLI resolution, EXE startup, UTF-8 JSON-RPC, EOF, stderr, exit codes, process-tree termination and settings rollback. POSIX shell execution is skipped on Windows. Windows ARM64 and x86, native Linux/macOS runs, and a manual session with the official VS Code integration remain unverified for this build.
 
 ## Contributing
 

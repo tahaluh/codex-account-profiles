@@ -2,6 +2,15 @@
 
 All notable changes to Codex Account Profiles are documented here.
 
+## 0.5.4
+
+- Resolve native Windows Codex executables in npm installations and in the official VS Code extension. Hide console windows for background processes and launch with literal argument vectors.
+- Build and package a Windows x64 EXE for Native Integration. Pass through standard streams and exit codes, terminate the process tree on shutdown, migrate legacy launcher paths, and restore the previous VS Code setting when disabled.
+- Refresh bundled CLI discovery when the official extension changes.
+- Use a configurable 60-second account RPC timeout and a separate 15-second initialization deadline. Cancel active RPCs when verification is interrupted.
+- Share login verification between poll and terminal-close events. Save a completed profile once, serialize registry updates and preserve committed profiles if refreshing the launcher registry fails.
+- Run synthetic Windows regression tests for the EXE, account RPCs, and the profile registry.
+
 ## 0.5.3
 
 - Verify imported credentials with an authenticated quota request instead of treating cached identity as proof of a usable login. Report verified, re-authentication-required, unverified, duplicate, invalid, and failed entries separately.
