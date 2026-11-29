@@ -14,7 +14,6 @@ import { writeFileAtomic, writeJsonAtomic } from "./fsUtils";
 import { readSharedQuotaCache, writeSharedQuotaCache } from "./quotaCache";
 import { loadCodexProxyEnvironment } from "./proxyEnv";
 import { refreshAccountTokensIfNeeded } from "./authTokens";
-import { confirmedLimitBoundary } from "./quotaPolicy";
 import { isPathInsideRoots } from "./profilePaths";
 import { AccountBackupFile, parseAccountBackup } from "./accountBackup";
 import { formatLimits } from "./quotaPresentation";
@@ -35,7 +34,6 @@ const hostStartedAt = Math.round(Date.now() - process.uptime() * 1000);
 let accountsView: AccountsView | undefined;
 let statusItem: vscode.StatusBarItem | undefined;
 let refreshCursor = 0;
-let automaticSwitchInFlight = false;
 const limitRequests = new Map<string, Promise<RateLimits>>();
 const LIMIT_CACHE_KEY = "codexAccountProfiles.rateLimitCache";
 const PREVIOUS_CLI_SETTING_KEY = "codexAccountProfiles.previousCliExecutable";
@@ -45,12 +43,6 @@ const TOKEN_REFRESH_STATE_KEY = "codexAccountProfiles.tokenRefreshState";
 const TEMPORARY_EXTENSION_STORAGE_ID = "tahaluh.tahaluh-codex-account-profiles";
 const LEGACY_CONFIGURATION_SECTION = "codexAccountSwitcher";
 const CONFIGURATION_KEYS = [
-  "autoSwitch",
-  "startupSelectionMode",
-  "startupProbePrompt",
-  "confirmBeforeSwitch",
-  "minimumRemainingPercent",
-  "cooldownMinutes",
   "cacheTtlSeconds",
   "refreshIntervalSeconds",
   "showStatusBar",
@@ -441,27 +433,6 @@ async function selectAccountForReauthentication(context: vscode.ExtensionContext
   if (selected) await reauthenticateAccount(context, store, selected.account);
 }
 
-async function chooseAccount(context: vscode.ExtensionContext, store: AccountStore, minimum: number, excludeId?: string): Promise<{ account: AccountProfile; limits: RateLimits } | undefined> {
-  const cooldownMs = config().get<number>("cooldownMinutes", 10) * 60 * 1000;
-  const candidates = store.all().filter((account) => {
-    if (!account.enabled || account.id === excludeId) return false;
-    if (!account.lastLimitedAt || cooldownMs <= 0) return true;
-    return Date.now() - account.lastLimitedAt >= cooldownMs;
-  });
-  const checked: Array<{ account: AccountProfile; limits: RateLimits; remaining: number }> = [];
-  for (const account of candidates) {
-    try {
-      const limits = await getLimits(context, account);
-      const remaining = remainingPercent(limits);
-      if (remaining >= minimum) checked.push({ account, limits, remaining });
-    } catch (error) {
-      console.warn(`Could not check Codex profile ${account.name}:`, error);
-    }
-  }
-  checked.sort((a, b) => b.remaining - a.remaining || a.account.priority - b.account.priority);
-  return checked[0];
-}
-
 async function addAccount(context: vscode.ExtensionContext, store: AccountStore): Promise<void> {
   const id = randomUUID();
   const codexHome = path.join(context.globalStorageUri.fsPath, "profiles", id);
@@ -737,10 +708,6 @@ async function syncLauncherRegistry(context: vscode.ExtensionContext, store: Acc
       forcedAccountId: null,
       cliFallback: process.env.CODEX_ACCOUNT_PROFILES_FALLBACK_CLI ?? null,
       accountRequestTimeoutSeconds: config().get<number>("accountRequestTimeoutSeconds", 60),
-      startupSelectionMode: config().get<number>("startupSelectionMode", 2),
-      startupProbePrompt: config().get<string>("startupProbePrompt", "Reply with OK."),
-      autoSwitch: config().get<boolean>("autoSwitch", false),
-      cooldownMinutes: config().get<number>("cooldownMinutes", 10),
       accounts: store.all().map(({ id, name, email, planType, codexHome, enabled, priority, importStatus }) => ({ id, name, email, planType, codexHome, enabled: enabled && importStatus !== "needsLogin", priority })),
     },
   ));
@@ -832,19 +799,6 @@ async function showLimits(context: vscode.ExtensionContext, store: AccountStore,
   vscode.window.showInformationMessage(rows.length ? rows.join(" | ") : "No Codex accounts configured.");
 }
 
-async function switchAccount(context: vscode.ExtensionContext, store: AccountStore, force = false): Promise<AccountProfile | undefined> {
-  const selected = await chooseAccount(context, store, config().get<number>("minimumRemainingPercent", 1));
-  if (!selected) {
-    vscode.window.showWarningMessage("No enabled Codex account has enough available quota.");
-    return undefined;
-  }
-  if (!force && config().get<boolean>("confirmBeforeSwitch", true)) {
-    const answer = await vscode.window.showInformationMessage(`Use Codex account '${selected.account.name}'?`, "Switch", "Cancel");
-    if (answer !== "Switch") return undefined;
-  }
-  return selected.account;
-}
-
 async function requestBackendSwitch(context: vscode.ExtensionContext, store: AccountStore, account: AccountProfile, confirm: boolean): Promise<boolean> {
   if (store.all().find(item => item.id === account.id)?.importStatus === "needsLogin") {
     vscode.window.showWarningMessage(`Re-authenticate '${account.name}' on this computer before selecting it.`);
@@ -883,63 +837,6 @@ async function requestBackendSwitch(context: vscode.ExtensionContext, store: Acc
     switchError = "Could not queue the Codex profile switch.";
     vscode.window.showErrorMessage(switchError);
     return false;
-  }
-}
-
-async function monitorAutomaticSwitch(context: vscode.ExtensionContext, store: AccountStore): Promise<void> {
-  if (!config().get<boolean>("autoSwitch", false)) return;
-  if (automaticSwitchInFlight) return;
-  const now = Date.now();
-  const lastSwitch = context.workspaceState.get<number>("codexAccountProfiles.lastAutoSwitch", 0);
-  if (now - lastSwitch < 30000) return;
-  const dataDir = runtimeDirectory(context);
-  const launcher = await readOwnedLauncher(dataDir);
-  const currentId = confirmedAccount(launcher, await readRuntimeJson<CurrentAccount>(dataDir, "current-account.json"))?.accountId;
-  if (!currentId) return;
-  let trigger = false;
-  let triggerAt = 0;
-  let finishedAt = 0;
-  try {
-    const event = JSON.parse(await fs.readFile(path.join(dataDir, "turn-finished.json"), "utf8")) as { accountId?: string; finishedAt?: number };
-    if (event.accountId === currentId && Number(event.finishedAt) >= (launcher?.startedAt ?? 0)) finishedAt = Number(event.finishedAt);
-  } catch { /* No completed message has been reported yet. */ }
-  try {
-    const event = JSON.parse(await fs.readFile(path.join(dataDir, "rate-limit-trigger.json"), "utf8"));
-    trigger = event.accountId === currentId && Number(event.detectedAt) >= (launcher?.startedAt ?? 0);
-    if (trigger) triggerAt = Number(event.detectedAt) || 0;
-  } catch { /* Automatic switching requires a confirmed launcher event. */ }
-  const current = store.all().find((account) => account.id === currentId && account.enabled);
-  if (!current) return;
-  const lastDecision = context.workspaceState.get<number>("codexAccountProfiles.lastAutoDecision", 0);
-  const eventAt = confirmedLimitBoundary(trigger, triggerAt, finishedAt, lastDecision);
-  if (!eventAt) return;
-  automaticSwitchInFlight = true;
-  try {
-    const currentLimits = await getLimits(context, current, true);
-    const currentRemaining = remainingPercent(currentLimits);
-    if (trigger) await store.markLimited(current.id);
-    // Only move at a message boundary, and only when the current account is
-    // below 100% while another account is completely available.
-    if (currentRemaining >= 100) {
-      await context.workspaceState.update("codexAccountProfiles.lastAutoDecision", eventAt);
-      try { await fs.unlink(path.join(dataDir, "rate-limit-trigger.json")); } catch {}
-      try { await fs.unlink(path.join(dataDir, "turn-finished.json")); } catch {}
-      return;
-    }
-    const next = await chooseAccount(context, store, 100, current.id);
-    try { await fs.unlink(path.join(dataDir, "rate-limit-trigger.json")); } catch { /* Already consumed. */ }
-    try { await fs.unlink(path.join(dataDir, "turn-finished.json")); } catch { /* Already consumed. */ }
-    if (!next) {
-      await context.workspaceState.update("codexAccountProfiles.lastAutoDecision", eventAt);
-      if (trigger) vscode.window.showWarningMessage("The Codex account reached its limit and no other account is available.");
-      return;
-    }
-    await context.workspaceState.update("codexAccountProfiles.lastAutoDecision", eventAt);
-    await context.workspaceState.update("codexAccountProfiles.lastAutoSwitch", now);
-    await requestBackendSwitch(context, store, next.account, false);
-    vscode.window.showInformationMessage(`Limit reached. Automatically switching to '${next.account.name}'.`);
-  } finally {
-    automaticSwitchInFlight = false;
   }
 }
 
@@ -1033,15 +930,19 @@ async function applyAccountReset(context: vscode.ExtensionContext, account: Acco
   }
 }
 
-async function manuallySelectAccount(context: vscode.ExtensionContext, store: AccountStore): Promise<void> {
-  const choices = store.all().filter((account) => account.enabled).map((account) => ({
+async function pickProfile(store: AccountStore, placeHolder: string): Promise<AccountProfile | undefined> {
+  const choices = store.all().filter(account => account.enabled && account.importStatus !== "needsLogin").map((account) => ({
     label: account.name,
     description: [account.email, account.planType].filter(Boolean).join(" / ") || "no email",
     account,
   }));
-  const choice = await vscode.window.showQuickPick(choices, { placeHolder: "Choose the account for the next Codex session" });
-  if (!choice) return;
-  await requestBackendSwitch(context, store, choice.account, true);
+  const choice = await vscode.window.showQuickPick(choices, { placeHolder });
+  return choice?.account;
+}
+
+async function manuallySelectAccount(context: vscode.ExtensionContext, store: AccountStore): Promise<void> {
+  const account = await pickProfile(store, "Choose the account for the next Codex session");
+  if (account) await requestBackendSwitch(context, store, account, true);
 }
 
 export function activate(context: vscode.ExtensionContext): void {
@@ -1100,11 +1001,7 @@ export function activate(context: vscode.ExtensionContext): void {
     .then(() => migrateLegacyConfiguration())
     .then(() => syncLauncherRegistry(context, store));
   context.subscriptions.push(vscode.workspace.onDidChangeConfiguration((event) => {
-    if (event.affectsConfiguration("codexAccountProfiles.accountRequestTimeoutSeconds")
-      || event.affectsConfiguration("codexAccountProfiles.startupSelectionMode")
-      || event.affectsConfiguration("codexAccountProfiles.startupProbePrompt")
-      || event.affectsConfiguration("codexAccountProfiles.autoSwitch")
-      || event.affectsConfiguration("codexAccountProfiles.cooldownMinutes")) {
+    if (event.affectsConfiguration("codexAccountProfiles.accountRequestTimeoutSeconds")) {
       void syncLauncherRegistry(context, store);
     }
   }));
@@ -1164,7 +1061,7 @@ export function activate(context: vscode.ExtensionContext): void {
   context.subscriptions.push(vscode.commands.registerCommand("codexAccountProfiles.showLimits", () => showLimits(context, store)));
   context.subscriptions.push(vscode.commands.registerCommand("codexAccountProfiles.switchAccount", () => manuallySelectAccount(context, store)));
   context.subscriptions.push(vscode.commands.registerCommand("codexAccountProfiles.startCodex", async () => {
-    const account = await switchAccount(context, store, config().get<boolean>("autoSwitch", false));
+    const account = await pickProfile(store, "Choose a profile for the Codex terminal");
     if (!account) return;
     const launcher = await installNativeLauncher(context, false);
     const terminal = vscode.window.createTerminal({ name: `Codex (${account.name})`, env: {
@@ -1193,8 +1090,6 @@ export function activate(context: vscode.ExtensionContext): void {
   const tokenRefreshTimer = setInterval(() => void runTokenRefreshSweep(context, store), 5 * 60 * 1000);
   context.subscriptions.push({ dispose: () => clearInterval(tokenRefreshTimer) });
   void runTokenRefreshSweep(context, store);
-  const autoSwitchTimer = setInterval(() => void monitorAutomaticSwitch(context, store), 5000);
-  context.subscriptions.push({ dispose: () => clearInterval(autoSwitchTimer) });
   const viewRefreshTimer = setInterval(() => {
     void accountsView?.refresh();
     void updateStatusBar(context, store);

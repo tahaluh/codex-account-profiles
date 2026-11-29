@@ -20,6 +20,10 @@ function fakeCodexEnv(directory, env = process.env) {
   }
   delete isolated.CODEX_ACCOUNT_PROFILES_FALLBACK_CLI;
   delete isolated.CODEX_ACCOUNT_PROFILES_DISABLE;
+  delete isolated.CODEX_ACCOUNT_PROFILES_NATIVE_INTEGRATION;
+  delete isolated.CODEX_ACCOUNT_PROFILES_LAUNCHER_PID;
+  delete isolated.CODEX_ACCOUNT_PROFILES_HOST_PID;
+  delete isolated.CODEX_ACCOUNT_PROFILES_HOST_STARTED_AT;
   isolated.PATH = process.platform === "win32" ? directory : [directory, path.dirname(process.execPath)].join(path.delimiter);
   return isolated;
 }

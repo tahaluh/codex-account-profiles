@@ -12,15 +12,12 @@ const { ensureWritableAuthHome } = require("./auth-home");
 const { prepareSharedHome } = require("./shared-home");
 const { createTurnLifecycle } = require("./turn-lifecycle");
 const { createConversationState, isMissingRollout } = require("./conversation-state");
-const { isConfirmedRateLimitDiagnostic, isConfirmedRateLimitMessage } = require("./proxy-policy");
 const { resolveDataDir, runtimeDataDir, hostRuntimeDir, launcherHost } = require("./data-dir");
 const { readNativeRegistry, readHostSelection } = require("./native-registry");
 
 // VS Code's Electron executable can run this script as Node during login.
 // Do not leak that mode to Codex or to the browser it opens for authentication.
 delete process.env.ELECTRON_RUN_AS_NODE;
-
-const DEFAULT_PROXY_LIMIT_COOLDOWN_MS = 10 * 60 * 1000;
 
 function start(home, cleanup = () => {}, runtime = {}, extraArgs = []) {
   const child = spawnCodex([...extraArgs, ...process.argv.slice(2)], {
@@ -30,17 +27,7 @@ function start(home, cleanup = () => {}, runtime = {}, extraArgs = []) {
   if (runtime.dataDir) {
     try { writeFileSync(join(runtime.dataDir, "codex.pid"), String(child.pid), { mode: 0o600 }); } catch { /* Best effort runtime metadata. */ }
   }
-  let limitReported = false;
-  child.stderr.on("data", (chunk) => {
-    process.stderr.write(chunk);
-    const message = chunk.toString();
-    if (!limitReported && isConfirmedRateLimitDiagnostic(message)) {
-      limitReported = true;
-      try {
-        writeJsonAtomicSync(join(runtime.dataDir, "rate-limit-trigger.json"), { accountId: runtime.accountId, detectedAt: Date.now() });
-      } catch { /* The extension can still detect exhaustion through polling. */ }
-    }
-  });
+  child.stderr.pipe(process.stderr, { end: false });
   child.once("error", () => { process.stderr.write("Could not start Codex. Check that codex is on PATH.\n"); process.exitCode = 1; });
   for (const signal of ["SIGTERM", "SIGINT"]) process.on(signal, () => { try { child.kill(signal); } catch {} });
   child.on("exit", (code, signal) => {
@@ -93,72 +80,7 @@ function stopBackendProcess(backendChild, timeoutMs = 5000) {
   });
 }
 
-function readLimits(home) {
-  return new Promise((resolve) => {
-    const child = spawnCodex(["-c", 'cli_auth_credentials_store="file"', "app-server"], {
-      env: { ...process.env, CODEX_HOME: home },
-      stdio: ["pipe", "pipe", "ignore"],
-    });
-    const rl = createInterface({ input: child.stdout });
-    const finish = (result = null) => { clearTimeout(timeout); rl.close(); child.kill(); resolve(result); };
-    const timeout = setTimeout(finish, 10000);
-    child.once("error", () => finish());
-    child.once("exit", () => finish());
-    child.stdin.on("error", () => finish());
-    rl.on("line", (line) => {
-      try {
-        const message = JSON.parse(line);
-        if (message.id === 1) {
-          child.stdin.write(JSON.stringify({ method: "initialized" }) + "\n");
-          child.stdin.write(JSON.stringify({ id: 2, method: "account/rateLimits/read", params: {} }) + "\n");
-        }
-        if (message.id === 2) {
-          clearTimeout(timeout);
-          rl.close();
-          child.kill();
-          resolve(message.result || null);
-        }
-      } catch { /* Ignore non-JSON diagnostics. */ }
-    });
-    child.stdin.write(JSON.stringify({ id: 1, method: "initialize", params: {
-      clientInfo: { name: "codex-account-profiles", title: "Codex Account Profiles", version: "0.1.0" },
-    } }) + "\n");
-  });
-}
-
-function runStartupProbe(home, prompt) {
-  return new Promise((resolve) => {
-    const child = spawnCodex(["-c", 'cli_auth_credentials_store="file"', "exec", "--ephemeral", "--skip-git-repo-check", prompt], {
-      env: { ...process.env, CODEX_HOME: home },
-      stdio: ["ignore", "ignore", "ignore"],
-    });
-    const timeout = setTimeout(() => {
-      child.kill("SIGTERM");
-      resolve(false);
-    }, 30000);
-    child.once("error", () => {
-      clearTimeout(timeout);
-      resolve(false);
-    });
-    child.once("exit", (code) => {
-      clearTimeout(timeout);
-      resolve(code === 0);
-    });
-  });
-}
-
-function remaining(result) {
-  const buckets = Object.keys(result?.rateLimitsByLimitId || {}).length
-    ? Object.values(result.rateLimitsByLimitId)
-    : [result?.rateLimits || result || {}];
-  const values = buckets.flatMap((limits) => [limits.primary, limits.secondary])
-    .filter(Boolean)
-    .map((window) => Math.max(0, 100 - (window.usedPercent ?? 100)));
-  return values.length ? Math.min(...values) : 0;
-}
-
-function startProxy(dataDir, selected, accounts, backendArgs, autoSwitch, proxyLimitCooldownMs = DEFAULT_PROXY_LIMIT_COOLDOWN_MS, registryDir = dataDir, owner, accountTimeoutMs = 60000) {
-  if (!Number.isFinite(proxyLimitCooldownMs) || proxyLimitCooldownMs < 0) proxyLimitCooldownMs = DEFAULT_PROXY_LIMIT_COOLDOWN_MS;
+function startProxy(dataDir, selected, accounts, backendArgs, registryDir, owner, accountTimeoutMs = 60000) {
   let current = selected;
   const runtimeId = owner && randomUUID();
   const proxyStartedAt = Math.round(Date.now() - process.uptime() * 1000);
@@ -169,16 +91,13 @@ function startProxy(dataDir, selected, accounts, backendArgs, autoSwitch, proxyL
   let initRequest;
   let initializedMessage;
   let clientInitialized = false;
-  let exhausted = false;
   let switching = false;
   let lastSwitchError;
   const turnLifecycle = createTurnLifecycle();
   let deferredSwitchTimer;
-  let exhaustionSwitchAttempted = false;
   let clientQueue = Promise.resolve();
   let recovering = false;
   let proxyClosing = false;
-  const limitedUntil = new Map();
   const conversations = createConversationState();
   let restoring = false;
   const pendingRequests = new Map();
@@ -199,13 +118,6 @@ function startProxy(dataDir, selected, accounts, backendArgs, autoSwitch, proxyL
     const registry = JSON.parse(readFileSync(join(registryDir, "accounts.json"), "utf8"));
     const registered = Array.isArray(registry) ? registry : registry.accounts;
     if (!Array.isArray(registered)) throw new Error("Account registry has no accounts array");
-    if (!Array.isArray(registry)) {
-      autoSwitch = registry.autoSwitch === true;
-      const configuredCooldown = Number(registry.cooldownMinutes);
-      proxyLimitCooldownMs = Number.isFinite(configuredCooldown) && configuredCooldown >= 0
-        ? configuredCooldown * 60 * 1000
-        : DEFAULT_PROXY_LIMIT_COOLDOWN_MS;
-    }
     accounts = registered.filter((account) => account && account.enabled !== false && existsSync(account.codexHome));
     return accounts;
   };
@@ -387,33 +299,12 @@ function startProxy(dataDir, selected, accounts, backendArgs, autoSwitch, proxyL
         reportIdentityError("Codex reported that no account is signed in.");
       }
       message = conversations.toClient(message);
-      if (turnLifecycle.recordBackendMessage(message)) {
-        try {
-          writeJsonAtomicSync(join(dataDir, "turn-finished.json"), {
-            accountId: current.id,
-            finishedAt: Date.now(),
-            method: message.method,
-          });
-        } catch {}
-      }
-      if (isConfirmedRateLimitMessage(message)) {
-        exhausted = true;
-        exhaustionSwitchAttempted = false;
-        try { writeJsonAtomicSync(join(dataDir, "rate-limit-trigger.json"), { accountId: current.id, detectedAt: Date.now() }); } catch {}
-      }
+      turnLifecycle.recordBackendMessage(message);
       const unverifiedAccountEvent = owner && switching && message.method === "account/updated";
       if ((!restoring || message.id !== undefined) && !unverifiedAccountEvent) process.stdout.write(JSON.stringify(message) + "\n");
       if (canSwitch()) schedulePendingSwitch();
     });
-    backendChild.stderr.on("data", (chunk) => {
-      process.stderr.write(chunk);
-      if (isConfirmedRateLimitDiagnostic(chunk.toString())) {
-        exhausted = true;
-        exhaustionSwitchAttempted = false;
-        try { writeJsonAtomicSync(join(dataDir, "rate-limit-trigger.json"), { accountId: current.id, detectedAt: Date.now() }); } catch {}
-        if (canSwitch()) schedulePendingSwitch();
-      }
-    });
+    backendChild.stderr.pipe(process.stderr, { end: false });
     backendChild.once("error", reject);
     backendChild.once("exit", (code, signal) => {
       clearTimeout(timeout);
@@ -497,9 +388,7 @@ function startProxy(dataDir, selected, accounts, backendArgs, autoSwitch, proxyL
   };
 
   const switchBackend = async (requestedId) => {
-    if (!canSwitch() || switching) return false;
-    if (!requestedId && exhaustionSwitchAttempted) return false;
-    if (!requestedId) exhaustionSwitchAttempted = true;
+    if (!requestedId || !canSwitch() || switching) return false;
     switching = true;
     lastSwitchError = undefined;
     const previousAccount = current;
@@ -507,34 +396,16 @@ function startProxy(dataDir, selected, accounts, backendArgs, autoSwitch, proxyL
     const previousShared = shared;
     let previousStopped = false;
     try {
-      if (!requestedId && remaining(await readLimits(current.codexHome)) >= 100) {
-        exhausted = false;
-        return false;
-      }
-      reloadAccounts();
-      if (!requestedId) limitedUntil.set(current.id, Date.now() + proxyLimitCooldownMs);
-      const candidates = [];
-      for (const account of accounts) {
-        if (account.id === current.id || account.enabled === false) continue;
-        if (requestedId && account.id !== requestedId) continue;
-        if (!requestedId && (limitedUntil.get(account.id) ?? 0) > Date.now()) continue;
-        const score = requestedId ? 100 : remaining(await readLimits(account.codexHome));
-        if (requestedId || score >= 100) candidates.push({ account, score });
-      }
-      candidates.sort((a, b) => b.score - a.score);
-      if (!candidates.length) return false;
+      const replacement = accounts.find(account => account.id === requestedId && account.id !== current.id);
+      if (!replacement) return false;
       // Release native conversation writer locks before resuming in the new
       // account. Never read full histories just to decide whether to switch.
       for (const id of pendingRequests.keys()) rejectPending(id, "Codex is changing accounts. Retry this request after the switch.");
       previousStopped = true;
       await stopBackendProcess(previousChild);
-      const replacement = candidates[0].account;
       const auth = await spawnBackend(replacement, true, true);
       current = replacement;
       notifyAccountUpdated(auth);
-      exhausted = false;
-      exhaustionSwitchAttempted = false;
-      try { unlinkSync(join(dataDir, "rate-limit-trigger.json")); } catch {}
       return true;
     } catch (error) {
       lastSwitchError = error.message || "Backend switch failed";
@@ -570,9 +441,7 @@ function startProxy(dataDir, selected, accounts, backendArgs, autoSwitch, proxyL
     deferredSwitchTimer = setTimeout(async () => {
       deferredSwitchTimer = undefined;
       if (!canSwitch() || switching) return;
-      try { reloadAccounts(); } catch (error) { process.stderr.write(`Codex registry reload failed: ${error}\n`); }
-      const switched = await consumePendingSwitchRequest();
-      if (!switched && autoSwitch && exhausted && canSwitch() && !switching) await switchBackend();
+      await consumePendingSwitchRequest();
     }, 100);
   };
 
@@ -583,7 +452,7 @@ function startProxy(dataDir, selected, accounts, backendArgs, autoSwitch, proxyL
     }
     try { writeJsonAtomicSync(join(dataDir, "launcher.json"), {
       pid: process.pid, hostPid: owner?.hostPid ?? process.ppid, runtimeId, updatedAt: Date.now(), startedAt: proxyStartedAt,
-      version: "0.5.6",
+      version: "0.5.7",
       phase: switching ? "switching" : canSwitch() ? "idle" : "busy",
       accountId: owner ? confirmedId : current.id, error: identityError, activeTurns: !turnLifecycle.isIdle(),
     }); } catch {}
@@ -604,7 +473,7 @@ function startProxy(dataDir, selected, accounts, backendArgs, autoSwitch, proxyL
   }, 500);
 
   const client = createInterface({ input: process.stdin });
-  const handleClientLine = async (line) => {
+  const handleClientLine = async (line, requestedAccount, changingAccount) => {
     let message;
     try { message = JSON.parse(line); } catch { return; }
     if (message.method === "initialize") {
@@ -613,8 +482,13 @@ function startProxy(dataDir, selected, accounts, backendArgs, autoSwitch, proxyL
       return;
     }
     if (message.method === "initialized") initializedMessage = message;
-    // A pending switch is consumed by the terminal backend event. Never switch
-    // as a side effect of forwarding an arbitrary client line.
+    const submitsTurn = message.method === "turn/start" || message.method === "turn/steer";
+    const rejectTurn = () => {
+      if (message.id !== undefined) process.stdout.write(JSON.stringify({ id: message.id, error: {
+        code: -32603, message: "Codex changed profiles before this message was sent. Submit a new request when ready.",
+      } }) + "\n");
+    };
+    if (submitsTurn && (changingAccount || switching || current.id !== requestedAccount)) return rejectTurn();
     while (switching) await new Promise((resolve) => setTimeout(resolve, 50));
     if (child?.stdin.writable) {
       try { await ensureConversation(message); }
@@ -641,7 +515,9 @@ function startProxy(dataDir, selected, accounts, backendArgs, autoSwitch, proxyL
         return;
       }
     } catch {}
-    clientQueue = clientQueue.then(() => handleClientLine(line)).catch((error) => {
+    const requestedAccount = current.id;
+    const changingAccount = switching;
+    clientQueue = clientQueue.then(() => handleClientLine(line, requestedAccount, changingAccount)).catch((error) => {
       process.stderr.write(`Codex client message failed: ${error}\n`);
     });
   });
@@ -674,7 +550,9 @@ async function main() {
     return;
   }
   const registryDir = resolveDataDir();
-  const nativeAppServer = process.env.CODEX_ACCOUNT_PROFILES_NATIVE_INTEGRATION === "1" && args.includes("app-server");
+  const nativeAppServer = args.includes("app-server")
+    && process.env.CODEX_ACCOUNT_PROFILES_NATIVE_INTEGRATION === "1"
+    && Number(process.env.CODEX_ACCOUNT_PROFILES_LAUNCHER_PID) === process.ppid;
   const managed = args.includes("app-server") && (nativeAppServer || relative(join(registryDir, "bin"), __dirname) === "");
   const owner = managed ? launcherHost() : undefined;
   const dataDir = owner ? hostRuntimeDir(registryDir, owner.hostPid) : runtimeDataDir(registryDir);
@@ -700,43 +578,13 @@ async function main() {
   if (!owner) {
     try { preference = JSON.parse(readFileSync(join(dataDir, "selection.json"), "utf8")).accountId; } catch {}
   }
-  const forcedId = process.env.CODEX_ACCOUNT_PROFILES_ACCOUNT_ID || preference || registry.forcedAccountId;
-  const forced = accounts.find((account) => account.id === forcedId);
-  if (process.env.CODEX_ACCOUNT_PROFILES_ACCOUNT_ID && !forced) throw new Error("The selected profile is unavailable");
-  if (forced) {
-    if (registry.forcedAccountId) {
-      try { writeJsonAtomicSync(join(registryDir, "accounts.json"), { ...registry, forcedAccountId: null }); } catch { /* Legacy one-shot preference. */ }
-    }
-    if (args.includes("app-server")) {
-      startProxy(dataDir, forced, accounts, args, registry.autoSwitch === true, Number(registry.cooldownMinutes) * 60 * 1000, registryDir, owner, accountTimeoutMs);
-    } else {
-      recordCurrentAccount(dataDir, forced);
-      const shared = prepareSharedHome(forced.codexHome);
-      start(shared.home, shared.cleanup, { dataDir, accountId: forced.id }, shared.args);
-    }
-    return;
-  }
-  // An official client has its own startup deadline. Without an explicit
-  // selection use the first enabled profile, as when standalone probes yield
-  // no result. Keep the same backend throughout initialization.
-  if (owner) {
-    startProxy(dataDir, accounts[0], accounts, args, registry.autoSwitch === true, Number(registry.cooldownMinutes) * 60 * 1000, registryDir, owner, accountTimeoutMs);
-    return;
-  }
-  let selected = accounts[0];
-  if (!Array.isArray(registry) && Number(registry.startupSelectionMode) === 2) {
-    const prompt = typeof registry.startupProbePrompt === "string" && registry.startupProbePrompt.trim()
-      ? registry.startupProbePrompt.trim()
-      : "Reply with OK.";
-    for (const account of accounts) await runStartupProbe(account.codexHome, prompt);
-  }
-  let best = -1;
-  for (const account of accounts) {
-    const score = remaining(await readLimits(account.codexHome));
-    if (score > best) { best = score; selected = account; }
-  }
+
+  const explicitId = process.env.CODEX_ACCOUNT_PROFILES_ACCOUNT_ID;
+  const chosenId = explicitId || preference || registry.forcedAccountId;
+  const selected = accounts.find(account => account.id === chosenId) || (explicitId ? undefined : accounts[0]);
+  if (!selected) throw new Error("The selected profile is unavailable");
   if (args.includes("app-server")) {
-    startProxy(dataDir, selected, accounts, args, registry.autoSwitch === true, Number(registry.cooldownMinutes) * 60 * 1000, registryDir, owner, accountTimeoutMs);
+    startProxy(dataDir, selected, accounts, args, registryDir, owner, accountTimeoutMs);
   } else {
     recordCurrentAccount(dataDir, selected);
     const shared = prepareSharedHome(selected.codexHome);

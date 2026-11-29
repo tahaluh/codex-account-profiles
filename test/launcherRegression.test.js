@@ -129,6 +129,8 @@ test("new and forked conversations survive a switch; success waits for every res
   await waitFor(() => fs.access(path.join(f.root, "resume-second")).then(() => true));
   await delay(350);
   await assert.rejects(fs.access(path.join(c.state, "switch-result.json")));
+  c.send({ id: 7, method: "turn/start", params: { threadId: "chat-new" } });
+  assert.match((await c.response(7)).error.message, /changed profiles/);
   assert.equal((await f.result(c)).success, true);
   for (const [id, threadId] of [[4, "chat-new"], [5, "chat-fork"]]) {
     c.send({ id, method: "turn/start", params: { threadId } });
