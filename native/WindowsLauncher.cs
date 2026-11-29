@@ -1,5 +1,6 @@
 using System;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -27,6 +28,15 @@ internal static class WindowsLauncher
 
             Environment.SetEnvironmentVariable("ELECTRON_RUN_AS_NODE", "1");
             Environment.SetEnvironmentVariable("CODEX_ACCOUNT_PROFILES_NATIVE_INTEGRATION", "1");
+            int launcherPid = Process.GetCurrentProcess().Id;
+            int hostPid = FindParent(launcherPid);
+            using (Process host = Process.GetProcessById(hostPid))
+            {
+                long startedAt = (long)(host.StartTime.ToUniversalTime() - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalMilliseconds;
+                Environment.SetEnvironmentVariable("CODEX_ACCOUNT_PROFILES_HOST_STARTED_AT", startedAt.ToString());
+            }
+            Environment.SetEnvironmentVariable("CODEX_ACCOUNT_PROFILES_HOST_PID", hostPid.ToString());
+            Environment.SetEnvironmentVariable("CODEX_ACCOUNT_PROFILES_LAUNCHER_PID", launcherPid.ToString());
             Environment.SetEnvironmentVariable("CODEX_ACCOUNT_PROFILES_DATA", Directory.GetParent(bin).FullName);
             var commandLine = new StringBuilder(Quote(executable)).Append(' ').Append(Quote(script));
             foreach (string argument in arguments) commandLine.Append(' ').Append(Quote(argument));
@@ -38,6 +48,43 @@ internal static class WindowsLauncher
             return 1;
         }
     }
+
+    private static int FindParent(int processId)
+    {
+        IntPtr snapshot = CreateToolhelp32Snapshot(2, 0);
+        if (snapshot == InvalidHandle) throw new Win32Exception();
+        try
+        {
+            var entry = new ProcessEntry();
+            entry.Size = (uint)Marshal.SizeOf(entry);
+            if (!Process32First(snapshot, ref entry)) throw new Win32Exception();
+            do
+            {
+                if (entry.ProcessId == processId && entry.ParentProcessId > 0)
+                    return (int)entry.ParentProcessId;
+            } while (Process32Next(snapshot, ref entry));
+            throw new InvalidOperationException("Could not identify the Codex launcher parent process.");
+        }
+        finally { CloseHandle(snapshot); }
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct ProcessEntry
+    {
+        public uint Size, Usage, ProcessId;
+        public UIntPtr DefaultHeapId;
+        public uint ModuleId, Threads, ParentProcessId;
+        public int PriorityClass;
+        public uint Flags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string ExeFile;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr CreateToolhelp32Snapshot(uint flags, uint processId);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern bool Process32First(IntPtr snapshot, ref ProcessEntry entry);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern bool Process32Next(IntPtr snapshot, ref ProcessEntry entry);
 
     // Windows C-runtime argv parsing treats backslashes specially before a quote.
     private static string Quote(string argument)

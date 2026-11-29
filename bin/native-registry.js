@@ -19,4 +19,20 @@ async function readNativeRegistry(directory, { waitMs = 0, pollMs = 50 } = {}) {
   }
 }
 
-module.exports = { readNativeRegistry };
+async function readHostSelection(directory, owner, waitMs = 3500) {
+  const file = join(directory, "host-selection.json");
+  const deadline = performance.now() + waitMs;
+  do {
+    try {
+      const selection = JSON.parse(readFileSync(file, "utf8"));
+      if (selection.hostPid === owner.hostPid && Number.isFinite(selection.writtenAt)
+        && selection.writtenAt >= (owner.hostStartedAt ?? Date.now() - 15000)
+        && selection.writtenAt <= Date.now()) return selection.accountId;
+    } catch { /* The extension host may still be activating. */ }
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) return undefined;
+    await delay(Math.min(50, remaining));
+  } while (true);
+}
+
+module.exports = { readNativeRegistry, readHostSelection };

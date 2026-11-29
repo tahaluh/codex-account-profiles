@@ -5,6 +5,7 @@ const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
 const { writeFakeCodex, fakeCodexEnv } = require("./fakeCodex");
+const { hostRuntimeDir } = require("../bin/data-dir");
 
 const launcher = path.resolve(__dirname, "..", "bin", "codex-account-profiles");
 
@@ -68,6 +69,7 @@ if (proxyBackend && profile() !== "first") {
 const rl = readline.createInterface({ input: process.stdin });
 rl.on("line", (line) => {
   const message = JSON.parse(line);
+  if (message.method === "account/read") process.stdout.write(JSON.stringify({ id: message.id, result: { account: { type: "chatgpt", email: profile() + "@example.invalid" } } }) + "\\n");
   if (message.method === "initialize") process.stdout.write(JSON.stringify({ id: message.id, result: {} }) + "\\n");
   if (message.method === "account/rateLimits/read") {
     const usedPercent = profile() === "first" ? 100 : 0;
@@ -107,6 +109,12 @@ rl.on("line", (line) => {
     await fs.writeFile(path.join(bin, "windows-runtime.txt"), process.env.CODEX_TEST_ELECTRON_EXECUTABLE || process.execPath);
     args = ["app-server"];
   }
+  const native = command !== process.execPath;
+  const state = native ? hostRuntimeDir(dataDir, process.pid) : dataDir;
+  if (native) {
+    await fs.mkdir(state, { recursive: true });
+    await fs.writeFile(path.join(state, "host-selection.json"), JSON.stringify({ hostPid: process.pid, writtenAt: Date.now() }));
+  }
   const child = spawn(command, args, {
     env: {
       ...fakeCodexEnv(fakeBin),
@@ -136,25 +144,26 @@ rl.on("line", (line) => {
   });
 
   child.stdin.write(JSON.stringify({ id: 1, method: "initialize", params: {} }) + "\n");
-  await waitFor(async () => (await currentAccount(dataDir)) === "first", 3000, errors);
-  await assert.rejects(fs.access(path.join(root, "electron-env-leaked")));
+  await waitFor(() => output.join("").includes('"id":1'), 4000, errors);
   child.stdin.write(JSON.stringify({ method: "initialized" }) + "\n");
+  await waitFor(async () => (await currentAccount(state)) === "first", 4000, errors);
+  await assert.rejects(fs.access(path.join(root, "electron-env-leaked")));
   child.stdin.write(JSON.stringify({ method: "turn/start", params: { scenario: "text" } }) + "\n");
   await delay(350);
-  assert.equal(await currentAccount(dataDir), "first");
-  await assert.rejects(fs.access(path.join(dataDir, "rate-limit-trigger.json")));
+  assert.equal(await currentAccount(state), "first");
+  await assert.rejects(fs.access(path.join(state, "rate-limit-trigger.json")));
 
   child.stdin.write(JSON.stringify({ method: "turn/start", params: { scenario: "limit" } }) + "\n");
-  await waitFor(async () => (await currentAccount(dataDir)) === "second", 5000, errors);
+  await waitFor(async () => (await currentAccount(state)) === "second", 5000, errors);
   const retiredPid = Number(await fs.readFile(path.join(root, "first-pid"), "utf8"));
   assert.throws(() => process.kill(retiredPid, 0), { code: "ESRCH" });
   if (process.platform !== "win32") await fs.access(path.join(root, "first-exited"));
   await assert.rejects(fs.access(path.join(root, "backend-overlap")));
 
-  const firstBackendPid = await fs.readFile(path.join(dataDir, "codex.pid"), "utf8");
+  const firstBackendPid = await fs.readFile(path.join(state, "codex.pid"), "utf8");
   child.stdin.write(JSON.stringify({ method: "test/crash" }) + "\n");
   await waitFor(async () => {
-    try { return (await fs.readFile(path.join(dataDir, "codex.pid"), "utf8")) !== firstBackendPid; } catch { return false; }
+    try { return (await fs.readFile(path.join(state, "codex.pid"), "utf8")) !== firstBackendPid; } catch { return false; }
   }, 5000, errors);
   child.stdin.write(JSON.stringify({ id: 9, method: "test/ping" }) + "\n");
   await waitFor(() => output.join("").includes('"id":9') && output.join("").includes('"profile":"second"'), 3000, errors);
@@ -168,11 +177,12 @@ rl.on("line", (line) => {
     ],
   }));
   child.stdin.write(JSON.stringify({ method: "turn/start", params: { scenario: "hold" } }) + "\n");
-  await fs.writeFile(path.join(dataDir, "switch-request.json"), JSON.stringify({ accountId: "third" }));
+  const runtimeId = JSON.parse(await fs.readFile(path.join(state, "launcher.json"), "utf8")).runtimeId;
+  await fs.writeFile(path.join(state, "switch-request.json"), JSON.stringify({ accountId: "third", runtimeId }));
   await delay(750);
-  assert.equal(await currentAccount(dataDir), "second", "manual switch must wait for turn/completed");
+  assert.equal(await currentAccount(state), "second", "manual switch must wait for turn/completed");
   child.stdin.write(JSON.stringify({ method: "test/complete" }) + "\n");
-  await waitFor(async () => (await currentAccount(dataDir)) === "third", 5000, errors);
+  await waitFor(async () => (await currentAccount(state)) === "third", 5000, errors);
   child.stdin.end();
   assert.equal(await exited, 0, errors.join(""));
 });

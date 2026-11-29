@@ -5,8 +5,8 @@ import { collectExportEntries, importProfileEntries, classifyImportFailure } fro
 import * as path from "node:path";
 import * as os from "node:os";
 import { randomUUID, createHash } from "node:crypto";
-import { evaluateSwitch, PendingSwitch, SwitchResult, LauncherState, SwitchProgress } from "./switchState";
-import { promises as fs, readFileSync, readdirSync, existsSync } from "node:fs";
+import { confirmedAccount, CurrentAccount, DisplayedAccount, evaluateSwitch, ownedLauncher, PendingSwitch, SwitchResult, LauncherState, SwitchProgress } from "./switchState";
+import { promises as fs, existsSync, readFileSync } from "node:fs";
 import { AccountProfile, AccountStore } from "./accountStore";
 import { AccountRequestOptions, consumeResetCredit, readIdentity, readRateLimits, remainingPercent, RateLimits } from "./codexClient";
 import { loginCompletion } from "./loginCompletion";
@@ -28,14 +28,16 @@ import { collectResetNotifications } from "./resetNotifications";
 import { buildResetSchedule, exportResetCalendar, resetScheduleText } from "./resetSchedule";
 import { ResetDashboardAccount } from "./resetPresentation";
 
-let activeId: string | undefined;
+let selectedId: string | undefined;
+let pendingSwitch: PendingSwitch | undefined;
+let switchError: string | undefined;
+const hostStartedAt = Math.round(Date.now() - process.uptime() * 1000);
 let accountsView: AccountsView | undefined;
 let statusItem: vscode.StatusBarItem | undefined;
 let refreshCursor = 0;
 let automaticSwitchInFlight = false;
 const limitRequests = new Map<string, Promise<RateLimits>>();
 const LIMIT_CACHE_KEY = "codexAccountProfiles.rateLimitCache";
-const PENDING_SWITCH_KEY = "codexAccountProfiles.pendingSwitch";
 const PREVIOUS_CLI_SETTING_KEY = "codexAccountProfiles.previousCliExecutable";
 const NATIVE_INTEGRATION_PROMPTED_KEY = "codexAccountProfiles.nativeIntegrationPrompted";
 const EXTERNAL_AUTH_SIGNATURE_KEY = "codexAccountProfiles.externalAuthSignature";
@@ -157,25 +159,25 @@ function isAuthenticationError(error: unknown): boolean {
   return /\b(auth|authentication|authenticated|unauthenticated|authorization|authorized|credential|credentials|login|logged.?out|sign.?in|token|expired|unauthorized|forbidden|401|403)\b/i.test(String(error));
 }
 
-let discoveredRuntime: string | undefined;
 function runtimeDirectory(context: vscode.ExtensionContext): string {
-  const { runtimeDataDir } = require(path.join(context.extensionPath, "bin", "data-dir.js"));
-  const expected = runtimeDataDir(context.globalStorageUri.fsPath);
-  const belongsToWindow = (directory: string) => {
-    try {
-      const launcher = JSON.parse(readFileSync(path.join(directory, "launcher.json"), "utf8"));
-      return launcher.hostPid === process.pid && Date.now() - launcher.updatedAt < 10000;
-    } catch { return false; }
-  };
-  if (discoveredRuntime && belongsToWindow(discoveredRuntime)) return discoveredRuntime;
-  if (belongsToWindow(expected)) return expected;
-  // Codex may launch before this extension activates and sets its environment.
-  // Discover only a live launcher owned by this extension host, never another window.
-  const root = context.globalStorageUri.fsPath;
-  const candidates = [root];
-  try { candidates.push(...readdirSync(path.join(root, "runtime")).map((name) => path.join(root, "runtime", name))); } catch {}
-  discoveredRuntime = candidates.find(belongsToWindow);
-  return discoveredRuntime || expected;
+  const { hostRuntimeDir } = require("../bin/data-dir");
+  return hostRuntimeDir(context.globalStorageUri.fsPath, process.pid);
+}
+
+function publishHostSelection(context: vscode.ExtensionContext): Promise<void> {
+  return writeJsonAtomic(path.join(runtimeDirectory(context), "host-selection.json"),
+    { hostPid: process.pid, writtenAt: Date.now(), accountId: selectedId });
+}
+
+function profileSelectionFile(context: vscode.ExtensionContext): string | undefined {
+  return context.storageUri && path.join(context.storageUri.fsPath, "selected-profile.json");
+}
+
+async function selectProfile(context: vscode.ExtensionContext, accountId: string | undefined): Promise<void> {
+  const file = profileSelectionFile(context);
+  if (file) await writeJsonAtomic(file, { accountId });
+  selectedId = accountId;
+  await publishHostSelection(context);
 }
 
 function sharedCodexHome(): string {
@@ -296,49 +298,53 @@ async function clearLimitError(context: vscode.ExtensionContext, accountId: stri
   });
 }
 
-async function readRuntimeJson<T>(context: vscode.ExtensionContext, name: string): Promise<T | undefined> {
-  try { return JSON.parse(await fs.readFile(path.join(runtimeDirectory(context), name), "utf8")) as T; } catch { return undefined; }
+async function readRuntimeJson<T>(directory: string, name: string): Promise<T | undefined> {
+  try { return JSON.parse(await fs.readFile(path.join(directory, name), "utf8")) as T; }
+  catch { return undefined; }
 }
 
-let resolvingSwitch: Promise<{ accountId?: string; pending: boolean; pendingLabel?: string }> | undefined;
-async function resolveDisplayedAccountId(context: vscode.ExtensionContext): Promise<{ accountId?: string; pending: boolean; pendingLabel?: string }> {
+async function readOwnedLauncher(directory: string): Promise<LauncherState | undefined> {
+  return ownedLauncher(await readRuntimeJson<LauncherState>(directory, "launcher.json"), process.pid, hostStartedAt, pid => {
+    try { process.kill(pid, 0); return true; }
+    catch { return false; }
+  });
+}
+
+let resolvingSwitch: Promise<DisplayedAccount> | undefined;
+async function resolveDisplayedAccountId(context: vscode.ExtensionContext): Promise<DisplayedAccount> {
   if (resolvingSwitch) return resolvingSwitch;
   resolvingSwitch = (async () => {
-    const current = await readRuntimeJson<{ accountId?: string; startedAt?: number }>(context, "current-account.json");
-    const pending = context.workspaceState.get<PendingSwitch>(PENDING_SWITCH_KEY);
-    const runtime = await readRuntimeJson<LauncherState>(context, "launcher.json");
-    if (!pending) return { accountId: runtime && Date.now() - (runtime.updatedAt || 0) < 10000 ? current?.accountId ?? activeId : activeId ?? current?.accountId, pending: false };
-    const [result, launcher, progress] = await Promise.all([
-      readRuntimeJson<SwitchResult>(context, "switch-result.json"),
-      readRuntimeJson<LauncherState>(context, "launcher.json"),
-      readRuntimeJson<SwitchProgress>(context, "switch-progress.json"),
+    const directory = runtimeDirectory(context);
+    const pending = pendingSwitch;
+    const [launcher, accountRecord, result, progress] = await Promise.all([
+      readOwnedLauncher(directory),
+      readRuntimeJson<CurrentAccount>(directory, "current-account.json"),
+      pending ? readRuntimeJson<SwitchResult>(directory, "switch-result.json") : undefined,
+      pending ? readRuntimeJson<SwitchProgress>(directory, "switch-progress.json") : undefined,
     ]);
+    const current = confirmedAccount(launcher, accountRecord);
+    const display = () => ({
+      accountId: current?.accountId,
+      selectedId,
+      pendingId: pendingSwitch?.accountId,
+      error: switchError ?? launcher?.error,
+    });
+    if (!pending || pendingSwitch !== pending) return display();
     const state = evaluateSwitch(pending, current, result, launcher, progress);
-    if (!state.done) return { accountId: pending.accountId, pending: true, pendingLabel: state.label };
-    const latest = context.workspaceState.get<PendingSwitch>(PENDING_SWITCH_KEY);
-    if (latest?.requestId !== pending.requestId || latest?.requestedAt !== pending.requestedAt) {
-      return { accountId: latest?.accountId ?? current?.accountId, pending: Boolean(latest) };
-    }
-    await context.workspaceState.update(PENDING_SWITCH_KEY, undefined);
-    activeId = state.error ? current?.accountId : pending.accountId;
-    await writeJsonAtomic(path.join(runtimeDirectory(context), "selection.json"), { accountId: activeId });
+    if (!state.done) return { ...display(), pendingLabel: state.label };
+    pendingSwitch = undefined;
+    switchError = state.error;
     if (state.error) {
-      const queued = await readRuntimeJson<PendingSwitch>(context, "switch-request.json");
-      if (queued?.requestId === pending.requestId) await fs.unlink(path.join(runtimeDirectory(context), "switch-request.json")).catch(() => undefined);
+      if (selectedId === pending.accountId) {
+        await selectProfile(context, current?.accountId ?? pending.previousSelection).catch(() => {
+          vscode.window.showWarningMessage("Could not save the previous Codex profile selection.");
+        });
+      }
       vscode.window.showWarningMessage(state.error);
     }
-    return { accountId: activeId, pending: false };
+    return display();
   })();
   try { return await resolvingSwitch; } finally { resolvingSwitch = undefined; }
-}
-
-async function readCurrentAccountId(context: vscode.ExtensionContext): Promise<string | undefined> {
-  try {
-    const current = JSON.parse(await fs.readFile(path.join(runtimeDirectory(context), "current-account.json"), "utf8"));
-    return current.accountId;
-  } catch {
-    return activeId;
-  }
 }
 
 async function updateStatusBar(context: vscode.ExtensionContext, store: AccountStore): Promise<void> {
@@ -348,11 +354,21 @@ async function updateStatusBar(context: vscode.ExtensionContext, store: AccountS
     return;
   }
   statusItem.show();
-  const accountId = await readCurrentAccountId(context);
-  const account = store.all().find((item) => item.id === accountId) ?? store.all().find((item) => item.id === activeId);
-  if (!account) {
-    statusItem.text = "◆ Codex account";
-    statusItem.tooltip = "Select Codex account";
+  const state = await resolveDisplayedAccountId(context);
+  const accounts = store.all();
+  const account = accounts.find((item) => item.id === state.accountId);
+  const selected = accounts.find((item) => item.id === state.selectedId);
+  const pending = accounts.find((item) => item.id === state.pendingId);
+  if (pending || state.error || !account || selected && selected.id !== account.id) {
+    statusItem.text = pending ? `◆ Switching: ${pending.name}`
+      : state.error ? "◆ Codex profile error"
+      : selected ? `◆ Selected: ${selected.name}` : "◆ Codex profile unknown";
+    statusItem.tooltip = [
+      state.pendingLabel,
+      state.error,
+      account ? `Confirmed active profile: ${account.name}` : "Active profile has not been confirmed by Codex in this window.",
+      selected ? `Selected profile: ${selected.name}` : undefined,
+    ].filter(Boolean).join("\n");
     return;
   }
   const cache = context.globalState.get<LimitCache>(LIMIT_CACHE_KEY, {});
@@ -720,6 +736,7 @@ async function syncLauncherRegistry(context: vscode.ExtensionContext, store: Acc
     {
       forcedAccountId: null,
       cliFallback: process.env.CODEX_ACCOUNT_PROFILES_FALLBACK_CLI ?? null,
+      accountRequestTimeoutSeconds: config().get<number>("accountRequestTimeoutSeconds", 60),
       startupSelectionMode: config().get<number>("startupSelectionMode", 2),
       startupProbePrompt: config().get<string>("startupProbePrompt", "Reply with OK."),
       autoSwitch: config().get<boolean>("autoSwitch", false),
@@ -773,7 +790,7 @@ async function deleteAccount(context: vscode.ExtensionContext, store: AccountSto
     return false;
   }
   await store.remove(account.id);
-  if (activeId === account.id) activeId = undefined;
+  if (selectedId === account.id) await selectProfile(context, undefined);
   const limitCache = context.globalState.get<LimitCache>(LIMIT_CACHE_KEY, {});
   const tokenState = context.globalState.get<TokenRefreshState>(TOKEN_REFRESH_STATE_KEY, {});
   delete limitCache[account.id];
@@ -840,38 +857,31 @@ async function requestBackendSwitch(context: vscode.ExtensionContext, store: Acc
     );
     if (answer !== "Switch") return false;
   }
-  const pending: PendingSwitch = { accountId: account.id, requestedAt: Date.now(), requestId: randomUUID() };
   try {
     await syncLauncherRegistry(context, store);
-    const launcher = await readRuntimeJson<LauncherState>(context, "launcher.json");
-    if (!launcher || Date.now() - (launcher.updatedAt || 0) >= 10000) {
-      // Older launchers need one reload to adopt the window-specific handshake.
-      const pid = Number(await fs.readFile(path.join(runtimeDirectory(context), "codex.pid"), "utf8").catch(() => "0"));
-      let running = false;
-      try { if (pid > 0) { process.kill(pid, 0); running = true; } } catch {}
-      activeId = account.id;
-      await writeJsonAtomic(path.join(runtimeDirectory(context), "selection.json"), { accountId: account.id });
-      await context.workspaceState.update(PENDING_SWITCH_KEY, undefined);
-      vscode.window.showInformationMessage(running
-        ? `Profile '${account.name}' selected. Reload the VS Code window once to activate the updated account switcher.`
-        : `Profile '${account.name}' selected for the next Codex session. Open Codex to use it.`);
+    const directory = runtimeDirectory(context);
+    const launcher = await readOwnedLauncher(directory);
+    const previousSelection = selectedId;
+    switchError = undefined;
+    await selectProfile(context, account.id);
+    if (!launcher?.runtimeId) {
+      pendingSwitch = undefined;
+      vscode.window.showInformationMessage(`Profile '${account.name}' selected for the next Codex session. Open Codex or reload this window to apply it.`);
       void accountsView?.refresh();
       await updateStatusBar(context, store);
       return true;
     }
-    try { await fs.unlink(path.join(runtimeDirectory(context), "switch-result.json")); } catch {}
-    await writeJsonAtomic(
-      path.join(runtimeDirectory(context), "switch-request.json"),
-      pending,
-    );
-    await context.workspaceState.update(PENDING_SWITCH_KEY, pending);
-    await writeJsonAtomic(path.join(runtimeDirectory(context), "selection.json"), { accountId: account.id });
+    const pending: PendingSwitch = { accountId: account.id, requestedAt: Date.now(), requestId: randomUUID(),
+      runtimeId: launcher.runtimeId, previousSelection };
+    await writeJsonAtomic(path.join(directory, "switch-request.json"), pending);
+    pendingSwitch = pending;
     vscode.window.showInformationMessage(`Codex switch to '${account.name}' queued. It will apply after the current request finishes.`);
     await updateStatusBar(context, store);
     void accountsView?.refresh(true);
     return true;
   } catch {
-    vscode.window.showErrorMessage("Could not queue the Codex profile switch.");
+    switchError = "Could not queue the Codex profile switch.";
+    vscode.window.showErrorMessage(switchError);
     return false;
   }
 }
@@ -883,21 +893,19 @@ async function monitorAutomaticSwitch(context: vscode.ExtensionContext, store: A
   const lastSwitch = context.workspaceState.get<number>("codexAccountProfiles.lastAutoSwitch", 0);
   if (now - lastSwitch < 30000) return;
   const dataDir = runtimeDirectory(context);
-  let currentId: string | undefined;
+  const launcher = await readOwnedLauncher(dataDir);
+  const currentId = confirmedAccount(launcher, await readRuntimeJson<CurrentAccount>(dataDir, "current-account.json"))?.accountId;
+  if (!currentId) return;
   let trigger = false;
   let triggerAt = 0;
   let finishedAt = 0;
   try {
-    const current = JSON.parse(await fs.readFile(path.join(dataDir, "current-account.json"), "utf8"));
-    currentId = current.accountId;
-  } catch { return; }
-  try {
     const event = JSON.parse(await fs.readFile(path.join(dataDir, "turn-finished.json"), "utf8")) as { accountId?: string; finishedAt?: number };
-    if (event.accountId === currentId) finishedAt = Number(event.finishedAt) || 0;
+    if (event.accountId === currentId && Number(event.finishedAt) >= (launcher?.startedAt ?? 0)) finishedAt = Number(event.finishedAt);
   } catch { /* No completed message has been reported yet. */ }
   try {
     const event = JSON.parse(await fs.readFile(path.join(dataDir, "rate-limit-trigger.json"), "utf8"));
-    trigger = event.accountId === currentId;
+    trigger = event.accountId === currentId && Number(event.detectedAt) >= (launcher?.startedAt ?? 0);
     if (trigger) triggerAt = Number(event.detectedAt) || 0;
   } catch { /* Automatic switching requires a confirmed launcher event. */ }
   const current = store.all().find((account) => account.id === currentId && account.enabled);
@@ -1044,6 +1052,16 @@ export function activate(context: vscode.ExtensionContext): void {
     else delete process.env.CODEX_ACCOUNT_PROFILES_FALLBACK_CLI;
   };
   refreshBundledCli();
+  process.env.CODEX_ACCOUNT_PROFILES_HOST_PID = String(process.pid);
+  process.env.CODEX_ACCOUNT_PROFILES_HOST_STARTED_AT = String(hostStartedAt);
+  const preference = profileSelectionFile(context);
+  try {
+    const saved = preference && JSON.parse(readFileSync(preference, "utf8"));
+    selectedId = typeof saved?.accountId === "string" ? saved.accountId : undefined;
+  } catch { selectedId = undefined; }
+  void publishHostSelection(context).catch(() => {
+    vscode.window.showWarningMessage("Could not publish the selected Codex profile for this window.");
+  });
   process.env.CODEX_ACCOUNT_PROFILES_INSTANCE = process.env.VSCODE_IPC_HOOK_CLI || context.storageUri?.fsPath || String(process.pid);
   const store = new AccountStore(context.globalState);
   context.subscriptions.push(vscode.extensions.onDidChange(() => {
@@ -1080,13 +1098,10 @@ export function activate(context: vscode.ExtensionContext): void {
   void fs.mkdir(context.globalStorageUri.fsPath, { recursive: true })
     .then(() => migrateTemporaryExtensionStorage(context, store))
     .then(() => migrateLegacyConfiguration())
-    .then(async () => {
-      const selection = await readRuntimeJson<{ accountId?: string }>(context, "selection.json");
-      activeId = selection?.accountId;
-      await syncLauncherRegistry(context, store);
-    });
+    .then(() => syncLauncherRegistry(context, store));
   context.subscriptions.push(vscode.workspace.onDidChangeConfiguration((event) => {
-    if (event.affectsConfiguration("codexAccountProfiles.startupSelectionMode")
+    if (event.affectsConfiguration("codexAccountProfiles.accountRequestTimeoutSeconds")
+      || event.affectsConfiguration("codexAccountProfiles.startupSelectionMode")
       || event.affectsConfiguration("codexAccountProfiles.startupProbePrompt")
       || event.affectsConfiguration("codexAccountProfiles.autoSwitch")
       || event.affectsConfiguration("codexAccountProfiles.cooldownMinutes")) {

@@ -3,17 +3,18 @@
 // The VS Code extension can use this launcher as the Codex CLI executable.
 // Account selection is performed before the CLI process starts.
 const { spawnCodex } = require("./codex-process");
+const { randomUUID } = require("node:crypto");
 const { existsSync, readFileSync, writeFileSync, mkdirSync, renameSync, unlinkSync } = require("node:fs");
 const { createInterface } = require("node:readline");
 const { homedir } = require("node:os");
-const { dirname, join } = require("node:path");
+const { dirname, join, relative } = require("node:path");
 const { ensureWritableAuthHome } = require("./auth-home");
 const { prepareSharedHome } = require("./shared-home");
 const { createTurnLifecycle } = require("./turn-lifecycle");
 const { createConversationState, isMissingRollout } = require("./conversation-state");
 const { isConfirmedRateLimitDiagnostic, isConfirmedRateLimitMessage } = require("./proxy-policy");
-const { resolveDataDir, runtimeDataDir } = require("./data-dir");
-const { readNativeRegistry } = require("./native-registry");
+const { resolveDataDir, runtimeDataDir, hostRuntimeDir, launcherHost } = require("./data-dir");
+const { readNativeRegistry, readHostSelection } = require("./native-registry");
 
 // VS Code's Electron executable can run this script as Node during login.
 // Do not leak that mode to Codex or to the browser it opens for authentication.
@@ -52,10 +53,10 @@ function start(home, cleanup = () => {}, runtime = {}, extraArgs = []) {
   });
 }
 
-function recordCurrentAccount(dataDir, account) {
+function recordCurrentAccount(dataDir, account, runtimeId) {
   try {
-    writeJsonAtomicSync(join(dataDir, "current-account.json"), { accountId: account.id, name: account.name, startedAt: Date.now() });
-    writeJsonAtomicSync(join(dataDir, "selection.json"), { accountId: account.id });
+    writeJsonAtomicSync(join(dataDir, "current-account.json"), { accountId: account.id, name: account.name, startedAt: Date.now(), runtimeId });
+    if (!runtimeId) writeJsonAtomicSync(join(dataDir, "selection.json"), { accountId: account.id });
   } catch { /* Runtime status is best effort. */ }
 }
 
@@ -156,9 +157,13 @@ function remaining(result) {
   return values.length ? Math.min(...values) : 0;
 }
 
-function startProxy(dataDir, selected, accounts, backendArgs, autoSwitch, proxyLimitCooldownMs = DEFAULT_PROXY_LIMIT_COOLDOWN_MS, registryDir = dataDir) {
+function startProxy(dataDir, selected, accounts, backendArgs, autoSwitch, proxyLimitCooldownMs = DEFAULT_PROXY_LIMIT_COOLDOWN_MS, registryDir = dataDir, owner, accountTimeoutMs = 60000) {
   if (!Number.isFinite(proxyLimitCooldownMs) || proxyLimitCooldownMs < 0) proxyLimitCooldownMs = DEFAULT_PROXY_LIMIT_COOLDOWN_MS;
   let current = selected;
+  const runtimeId = owner && randomUUID();
+  const proxyStartedAt = Math.round(Date.now() - process.uptime() * 1000);
+  let confirmedId;
+  let identityError;
   let child;
   let shared;
   let initRequest;
@@ -204,10 +209,46 @@ function startProxy(dataDir, selected, accounts, backendArgs, autoSwitch, proxyL
     return accounts;
   };
 
+  function publishIdentity(account, result) {
+    const identity = result?.account;
+    const authMode = identity?.type === "apiKey" ? "apiKey" : identity?.type === "chatgpt" ? "chatgpt" : null;
+    if (!authMode || (account.email && (typeof identity.email !== "string" || identity.email.toLowerCase() !== account.email.toLowerCase()))) {
+      throw new Error("Codex did not confirm the expected authorization for this profile.");
+    }
+    confirmedId = account.id;
+    identityError = undefined;
+    recordCurrentAccount(dataDir, account, runtimeId);
+    writeRuntime();
+    return { authMode, planType: identity.planType ?? null };
+  }
+
+  function reportIdentityError(error) {
+    confirmedId = undefined;
+    identityError = error;
+    writeRuntime();
+  }
+
+  function notifyAccountUpdated(auth) {
+    if (auth) process.stdout.write(JSON.stringify({ method: "account/updated", params: auth }) + "\n");
+  }
+
+  function verifyInitialIdentity(backend, account) {
+    void callBackend("account/read", { refreshToken: false }, accountTimeoutMs).then(result => {
+      if (backend === child && !switching) publishIdentity(account, result);
+    }).catch(() => {
+      if (backend === child && !switching && confirmedId !== account.id) reportIdentityError("Could not verify the account reported by Codex.");
+    });
+  }
+
   const consumePendingSwitchRequest = async () => {
-    if (!canSwitch() || switching) return false;
+    if (!canSwitch() || switching || (owner && !initializedMessage)) return false;
     const requestPath = join(dataDir, "switch-request.json");
     const claimedPath = join(dataDir, `.switch-request-${process.pid}.json`);
+    if (owner) {
+      try {
+        if (JSON.parse(readFileSync(requestPath, "utf8")).runtimeId !== runtimeId) return false;
+      } catch { return false; }
+    }
     try { renameSync(requestPath, claimedPath); } catch (error) {
       if (error.code !== "ENOENT") process.stderr.write("Could not read a pending Codex switch.\n");
       return false;
@@ -215,13 +256,21 @@ function startProxy(dataDir, selected, accounts, backendArgs, autoSwitch, proxyL
     let request;
     try {
       request = JSON.parse(readFileSync(claimedPath, "utf8"));
+      if (owner && request.runtimeId !== runtimeId) return false;
       reloadAccounts();
       const available = accounts.some((account) => account.id === request.accountId);
       writeJsonAtomicSync(join(dataDir, "switch-progress.json"), { ...request, phase: "switching", updatedAt: Date.now(), launcherPid: process.pid });
+      if (available && owner && request.accountId === current.id && confirmedId !== current.id) {
+        const backend = child;
+        const identity = await callBackend("account/read", { refreshToken: false }, accountTimeoutMs);
+        if (backend !== child || proxyClosing) throw new Error("Codex disconnected while checking authorization.");
+        notifyAccountUpdated(publishIdentity(current, identity));
+      }
       const switched = available && (request.accountId === current.id || await switchBackend(request.accountId));
       writeJsonAtomicSync(join(dataDir, "switch-result.json"), {
         accountId: request.accountId,
         requestId: request.requestId,
+        runtimeId,
         success: Boolean(switched),
         completedAt: Date.now(),
         error: switched ? undefined : available ? lastSwitchError || "Backend switch failed" : "Account is unavailable",
@@ -229,7 +278,7 @@ function startProxy(dataDir, selected, accounts, backendArgs, autoSwitch, proxyL
       return Boolean(switched);
     } catch (error) {
       if (request?.accountId) writeJsonAtomicSync(join(dataDir, "switch-result.json"), {
-        accountId: request.accountId, requestId: request.requestId, success: false, completedAt: Date.now(), error: "Could not process the profile switch",
+        accountId: request.accountId, requestId: request.requestId, runtimeId, success: false, completedAt: Date.now(), error: "Could not process the profile switch",
       });
       process.stderr.write("Could not process a pending Codex switch.\n");
       return false;
@@ -238,7 +287,8 @@ function startProxy(dataDir, selected, accounts, backendArgs, autoSwitch, proxyL
     }
   };
 
-  const spawnBackend = (account, replay) => new Promise((resolve, reject) => {
+  const spawnBackend = (account, replay, requireIdentity = false) => new Promise((resolve, reject) => {
+    if (owner) { confirmedId = undefined; identityError = undefined; writeRuntime(); }
     const backendShared = prepareSharedHome(account.codexHome);
     const backendChild = spawnCodex([...backendShared.args, ...backendArgs], {
       env: { ...process.env, CODEX_HOME: backendShared.home },
@@ -281,7 +331,12 @@ function startProxy(dataDir, selected, accounts, backendArgs, autoSwitch, proxyL
         }
         if (!replay) {
           clearTimeout(timeout);
-          recordCurrentAccount(dataDir, account);
+          if (owner) {
+            // Some official clients do not send a separate initialized notification.
+            initializedMessage ??= { method: "initialized" };
+            backendChild.stdin.write(JSON.stringify(initializedMessage) + "\n");
+            verifyInitialIdentity(backendChild, account);
+          } else recordCurrentAccount(dataDir, account);
           process.stdout.write(line + "\n");
           resolve();
           return;
@@ -301,23 +356,41 @@ function startProxy(dataDir, selected, accounts, backendArgs, autoSwitch, proxyL
             if (!isMissingRollout(error)) throw new Error("Codex could not restore a conversation; the previous account will be recovered.");
           });
         });
-        Promise.all(restored).then(() => {
-          restoring = false;
+        Promise.all(restored).then(async () => {
           clearTimeout(timeout);
+          if (owner) {
+            try {
+              const identity = await callBackend("account/read", { refreshToken: false }, accountTimeoutMs);
+              if (child !== backendChild || proxyClosing) throw new Error("Codex backend disconnected while checking authorization.");
+              return publishIdentity(account, identity);
+            } catch (error) {
+              if (requireIdentity || child !== backendChild || proxyClosing) throw error;
+              reportIdentityError("Could not verify the account reported by Codex.");
+            }
+            return;
+          }
           recordCurrentAccount(dataDir, account);
-          resolve();
-        }, (error) => { restoring = false; clearTimeout(timeout); reject(error); });
+        }).finally(() => { restoring = false; clearTimeout(timeout); }).then(resolve, reject);
         return;
       }
       const request = !message.method && pendingRequests.get(message.id);
       if (request) {
         pendingRequests.delete(message.id);
         pendingSince.delete(message.id);
+        if (owner && request.method === "account/read" && !switching) {
+          try {
+            if (message.error) throw new Error();
+            publishIdentity(account, message.result);
+          } catch { reportIdentityError("Could not verify the account reported by Codex."); }
+        }
         if (!message.error) {
           conversations.remember(request, message.result);
           conversations.noteRequest(request);
           if (["thread/archive", "thread/unsubscribe"].includes(request.method)) conversations.remove(request.params?.threadId);
         }
+      }
+      if (owner && !switching && message.method === "account/updated" && message.params?.authMode === null) {
+        reportIdentityError("Codex reported that no account is signed in.");
       }
       message = conversations.toClient(message);
       if (turnLifecycle.recordBackendMessage(message)) {
@@ -334,7 +407,8 @@ function startProxy(dataDir, selected, accounts, backendArgs, autoSwitch, proxyL
         exhaustionSwitchAttempted = false;
         try { writeJsonAtomicSync(join(dataDir, "rate-limit-trigger.json"), { accountId: current.id, detectedAt: Date.now() }); } catch {}
       }
-      if (!restoring || message.id !== undefined) process.stdout.write(JSON.stringify(message) + "\n");
+      const unverifiedAccountEvent = owner && switching && message.method === "account/updated";
+      if ((!restoring || message.id !== undefined) && !unverifiedAccountEvent) process.stdout.write(JSON.stringify(message) + "\n");
       if (canSwitch()) schedulePendingSwitch();
     });
     backendChild.stderr.on("data", (chunk) => {
@@ -353,12 +427,17 @@ function startProxy(dataDir, selected, accounts, backendArgs, autoSwitch, proxyL
       reject(new Error(`Codex backend exited during initialization or restoration (${signal || code || "unknown"})`));
       for (const reply of replayReplies.values()) reply.reject(new Error("Codex backend exited"));
       replayReplies.clear();
+      for (const [id, reply] of internalRequests) {
+        if (reply.backend !== backendChild) continue;
+        clearTimeout(reply.timer);
+        internalRequests.delete(id);
+        reply.reject(new Error("Codex backend exited"));
+      }
       if (backendChild !== child || switching) return;
       try { backendShared.cleanup(); } catch {}
       child = undefined;
       shared = undefined;
-      for (const reply of internalRequests.values()) { clearTimeout(reply.timer); reply.reject(new Error("Codex backend exited")); }
-      internalRequests.clear();
+      if (owner) reportIdentityError("Codex disconnected. Waiting for the backend to restart.");
       for (const id of pendingRequests.keys()) process.stdout.write(JSON.stringify({ id, error: { code: -32603, message: "Codex backend exited; retry the request after reconnection." } }) + "\n");
       pendingRequests.clear();
       pendingSince.clear();
@@ -378,7 +457,7 @@ function startProxy(dataDir, selected, accounts, backendArgs, autoSwitch, proxyL
     try {
       while (!proxyClosing) {
         try {
-          await spawnBackend(account, true);
+          notifyAccountUpdated(await spawnBackend(account, true));
           process.stderr.write("Codex backend restarted successfully.\n");
           return;
         } catch (error) {
@@ -398,10 +477,11 @@ function startProxy(dataDir, selected, accounts, backendArgs, autoSwitch, proxyL
     }
   }
 
-  const callBackend = (method, params) => new Promise((resolve, reject) => {
-    const id = `codex-account-profiles-internal-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-    const timer = setTimeout(() => { internalRequests.delete(id); reject(new Error("Codex conversation request timed out")); }, 15000);
-    internalRequests.set(id, { resolve, reject, timer });
+  const callBackend = (method, params, timeoutMs = 15000) => new Promise((resolve, reject) => {
+    if (!child?.stdin.writable) return reject(new Error("Codex backend is unavailable."));
+    const id = `codex-account-profiles-internal-${randomUUID()}`;
+    const timer = setTimeout(() => { internalRequests.delete(id); reject(new Error(`Codex ${method} request timed out`)); }, timeoutMs);
+    internalRequests.set(id, { resolve, reject, timer, backend: child });
     child.stdin.write(JSON.stringify({ id, method, params }) + "\n");
   });
 
@@ -455,8 +535,9 @@ function startProxy(dataDir, selected, accounts, backendArgs, autoSwitch, proxyL
       previousStopped = true;
       await stopBackendProcess(previousChild);
       const replacement = candidates[0].account;
-      await spawnBackend(replacement, true);
+      const auth = await spawnBackend(replacement, true, true);
       current = replacement;
+      notifyAccountUpdated(auth);
       exhausted = false;
       exhaustionSwitchAttempted = false;
       try { unlinkSync(join(dataDir, "rate-limit-trigger.json")); } catch {}
@@ -474,11 +555,12 @@ function startProxy(dataDir, selected, accounts, backendArgs, autoSwitch, proxyL
       shared = previousShared;
       if (!previousStopped && previousChild && previousChild.exitCode === null && previousChild.signalCode === null) {
         try { writeFileSync(join(dataDir, "codex.pid"), String(previousChild.pid), { mode: 0o600 }); } catch {}
-        recordCurrentAccount(dataDir, previousAccount);
+        if (!owner) recordCurrentAccount(dataDir, previousAccount);
       } else {
         child = undefined;
         shared = undefined;
-        try { await spawnBackend(previousAccount, true); } catch (restoreError) {
+        try { notifyAccountUpdated(await spawnBackend(previousAccount, true)); } catch (restoreError) {
+          if (owner) reportIdentityError("Could not verify the restored Codex profile.");
           process.stderr.write(`Codex previous backend restore failed: ${restoreError}\n`);
         }
       }
@@ -506,9 +588,10 @@ function startProxy(dataDir, selected, accounts, backendArgs, autoSwitch, proxyL
       if (request && isReadOnly(request.method) && Date.now() - startedAt >= 30000) rejectPending(id, "Codex did not answer this read request in time. Retry the request.");
     }
     try { writeJsonAtomicSync(join(dataDir, "launcher.json"), {
-      pid: process.pid, hostPid: process.ppid, version: "0.5.3", updatedAt: Date.now(),
+      pid: process.pid, hostPid: owner?.hostPid ?? process.ppid, runtimeId, updatedAt: Date.now(), startedAt: proxyStartedAt,
+      version: "0.5.5",
       phase: switching ? "switching" : canSwitch() ? "idle" : "busy",
-      accountId: current.id, activeTurns: !turnLifecycle.isIdle(),
+      accountId: owner ? confirmedId : current.id, error: identityError, activeTurns: !turnLifecycle.isIdle(),
     }); } catch {}
     if (!canSwitch() && !switching) {
       try {
@@ -535,7 +618,10 @@ function startProxy(dataDir, selected, accounts, backendArgs, autoSwitch, proxyL
       await spawnBackend(current, false);
       return;
     }
-    if (message.method === "initialized") initializedMessage = message;
+    if (message.method === "initialized") {
+      if (owner && initializedMessage) return;
+      initializedMessage = message;
+    }
     // A pending switch is consumed by the terminal backend event. Never switch
     // as a side effect of forwarding an arbitrary client line.
     while (switching) await new Promise((resolve) => setTimeout(resolve, 50));
@@ -573,7 +659,11 @@ function startProxy(dataDir, selected, accounts, backendArgs, autoSwitch, proxyL
     proxyClosing = true;
     clearInterval(pendingSwitchTimer);
     clearInterval(heartbeat);
-    try { unlinkSync(join(dataDir, "launcher.json")); } catch {}
+    const launcherFile = join(dataDir, "launcher.json");
+    try {
+      const launcher = JSON.parse(readFileSync(launcherFile, "utf8"));
+      if (launcher.pid === process.pid && launcher.runtimeId === runtimeId) unlinkSync(launcherFile);
+    } catch { /* The launcher record may already have been replaced. */ }
     clearTimeout(deferredSwitchTimer);
     await stopBackendProcess(child);
     try { shared?.cleanup(); } catch {}
@@ -593,10 +683,17 @@ async function main() {
     return;
   }
   const registryDir = resolveDataDir();
-  const dataDir = runtimeDataDir(registryDir);
-  mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   const nativeAppServer = process.env.CODEX_ACCOUNT_PROFILES_NATIVE_INTEGRATION === "1" && args.includes("app-server");
-  const registry = await readNativeRegistry(registryDir, { waitMs: nativeAppServer ? 5000 : 0 });
+  const managed = args.includes("app-server") && (nativeAppServer || relative(join(registryDir, "bin"), __dirname) === "");
+  const owner = managed ? launcherHost() : undefined;
+  const dataDir = owner ? hostRuntimeDir(registryDir, owner.hostPid) : runtimeDataDir(registryDir);
+  mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  const [registry, hostPreference] = await Promise.all([
+    readNativeRegistry(registryDir, { waitMs: nativeAppServer ? 5000 : 0 }),
+    owner ? readHostSelection(dataDir, owner) : undefined,
+  ]);
+  const seconds = Number(registry.accountRequestTimeoutSeconds ?? 60);
+  const accountTimeoutMs = 1000 * (Number.isFinite(seconds) ? Math.min(300, Math.max(1, seconds)) : 60);
   if (Object.hasOwn(registry, "cliFallback")) {
     if (typeof registry.cliFallback === "string" && existsSync(registry.cliFallback)) {
       process.env.CODEX_ACCOUNT_PROFILES_FALLBACK_CLI = registry.cliFallback;
@@ -608,8 +705,10 @@ async function main() {
     start(process.env.CODEX_HOME || join(homedir(), ".codex"));
     return;
   }
-  let preference;
-  try { preference = JSON.parse(readFileSync(join(dataDir, "selection.json"), "utf8")).accountId; } catch {}
+  let preference = hostPreference;
+  if (!owner) {
+    try { preference = JSON.parse(readFileSync(join(dataDir, "selection.json"), "utf8")).accountId; } catch {}
+  }
   const forcedId = process.env.CODEX_ACCOUNT_PROFILES_ACCOUNT_ID || preference || registry.forcedAccountId;
   const forced = accounts.find((account) => account.id === forcedId);
   if (process.env.CODEX_ACCOUNT_PROFILES_ACCOUNT_ID && !forced) throw new Error("The selected profile is unavailable");
@@ -618,7 +717,7 @@ async function main() {
       try { writeJsonAtomicSync(join(registryDir, "accounts.json"), { ...registry, forcedAccountId: null }); } catch { /* Legacy one-shot preference. */ }
     }
     if (args.includes("app-server")) {
-      startProxy(dataDir, forced, accounts, args, registry.autoSwitch === true, Number(registry.cooldownMinutes) * 60 * 1000, registryDir);
+      startProxy(dataDir, forced, accounts, args, registry.autoSwitch === true, Number(registry.cooldownMinutes) * 60 * 1000, registryDir, owner, accountTimeoutMs);
     } else {
       recordCurrentAccount(dataDir, forced);
       const shared = prepareSharedHome(forced.codexHome);
@@ -639,7 +738,7 @@ async function main() {
     if (score > best) { best = score; selected = account; }
   }
   if (args.includes("app-server")) {
-    startProxy(dataDir, selected, accounts, args, registry.autoSwitch === true, Number(registry.cooldownMinutes) * 60 * 1000, registryDir);
+    startProxy(dataDir, selected, accounts, args, registry.autoSwitch === true, Number(registry.cooldownMinutes) * 60 * 1000, registryDir, owner, accountTimeoutMs);
   } else {
     recordCurrentAccount(dataDir, selected);
     const shared = prepareSharedHome(selected.codexHome);

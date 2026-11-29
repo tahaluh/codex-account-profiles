@@ -6,15 +6,10 @@ import { renderAccountsViewHtml } from "./accountsViewHtml";
 import { LimitCache, TokenRefreshState } from "./extensionState";
 import { escapeHtml, formatAge, formatLimitHtml, quotaTone } from "./quotaPresentation";
 import { ResetHistory } from "./resetTracker";
+import { DisplayedAccount } from "./switchState";
 import { renderResetAgenda } from "./resetSchedule";
 import { classifyImportFailure } from "./profileTransfer";
 import { AccountSortOrder, ResetDashboardAccount, renderCreditDetails, renderHistory, renderResetDashboard, sortResetAccounts } from "./resetPresentation";
-
-interface DisplayedAccount {
-  accountId?: string;
-  pending: boolean;
-  pendingLabel?: string;
-}
 
 export interface AccountsViewDependencies {
   addAccount(): Promise<void>;
@@ -145,24 +140,29 @@ export class AccountsView implements vscode.WebviewViewProvider {
         ? '<div class="limit auth-error"><strong>Authentication required</strong><small>Sign in again to use this account.</small></div>'
         : result ? formatLimitHtml(result) : "Limits unavailable";
       const isActive = account.id === displayedAccount.accountId;
-      const isPending = isActive && displayedAccount.pending;
+      const isPending = account.id === displayedAccount.pendingId;
+      const isSelected = account.id === displayedAccount.selectedId && !isActive;
+      const stateLabel = isPending ? displayedAccount.pendingLabel || "Switching"
+        : isActive ? "Current" : isSelected ? "Selected for next session" : "";
       const action = hasAuthError
         ? `<button class="reauth" data-id="${escapeHtml(account.id)}">Re-authenticate</button>`
-        : `<button class="switch" data-id="${escapeHtml(account.id)}" data-name="${escapeHtml(account.name)}" ${isActive || !account.enabled ? "disabled" : ""}>${!account.enabled ? "Disabled" : isPending ? escapeHtml(displayedAccount.pendingLabel || "Switching...") : isActive ? "Current" : "Use this account"}</button>`;
+        : `<button class="switch" data-id="${escapeHtml(account.id)}" data-name="${escapeHtml(account.name)}" ${isPending || isActive || !account.enabled ? "disabled" : ""}>${!account.enabled ? "Disabled" : isPending ? escapeHtml(displayedAccount.pendingLabel || "Switching...") : isActive ? "Current" : "Use this account"}</button>`;
       const resetAction = !hasAuthError && account.enabled && ((result?.rateLimitResetCredits?.availableCount || 0) > 0 || snapshot.pendingReset)
         ? `<button class="secondary apply-reset" data-id="${escapeHtml(account.id)}">${snapshot.pendingReset ? "Check / retry previous reset…" : "Use a banked reset…"}</button>` : "";
       const accountDescription = [account.email ?? "login pending", account.planType].filter(Boolean).join(" / ");
       const cacheText = snapshot.checkedAt ? `Quota checked ${formatAge(snapshot.checkedAt)}` : "Quota not checked";
       const tokenText = tokenState[account.id]?.refreshedAt ? `Token refreshed ${formatAge(tokenState[account.id]?.refreshedAt)}` : tokenState[account.id]?.error ? "Token refresh failed" : "Token refresh idle";
       const health = hasAuthError ? "Needs auth" : remaining === undefined ? "Unknown" : `${remaining.toFixed(0)}% available`;
-      rows.push(`<article class="${isActive ? "active" : ""}"><div class="account-head"><div class="account"><strong>${escapeHtml(account.name)} ${isPending ? `<small>${escapeHtml(displayedAccount.pendingLabel || "Switching")}</small>` : isActive ? "<small>Current</small>" : ""}</strong><span>${escapeHtml(accountDescription)}</span></div><button class="remove" data-id="${escapeHtml(account.id)}" title="Remove account" aria-label="Remove account">x</button></div><div class="health ${remaining === undefined ? "" : quotaTone(remaining)}">${escapeHtml(health)}</div><div class="quota"><div class="quota-label">Quota</div><div class="limits">${limits}<div data-account-reset="${escapeHtml(account.id)}">${renderCreditDetails(result)}${renderHistory(history)}</div></div></div><div class="meta"><span>${escapeHtml(cacheText)}</span><span>${escapeHtml(tokenText)}</span></div>${transferNote}${action}${resetAction}</article>`);
+      rows.push(`<article class="${isActive ? "active" : ""}"><div class="account-head"><div class="account"><strong>${escapeHtml(account.name)} ${stateLabel ? `<small>${escapeHtml(stateLabel)}</small>` : ""}</strong><span>${escapeHtml(accountDescription)}</span></div><button class="remove" data-id="${escapeHtml(account.id)}" title="Remove account" aria-label="Remove account">x</button></div><div class="health ${remaining === undefined ? "" : quotaTone(remaining)}">${escapeHtml(health)}</div><div class="quota"><div class="quota-label">Quota</div><div class="limits">${limits}<div data-account-reset="${escapeHtml(account.id)}">${renderCreditDetails(result)}${renderHistory(history)}</div></div></div><div class="meta"><span>${escapeHtml(cacheText)}</span><span>${escapeHtml(tokenText)}</span></div>${transferNote}${action}${resetAction}</article>`);
     }
     const resetDashboard = renderResetDashboard(ordered);
     const resetAgenda = renderResetAgenda(ordered);
-    const renderedContent = JSON.stringify({ codexInstalled, rows, sortOrder, resetDashboard, resetAgenda });
+    const runtimeNotice = displayedAccount.error || (!displayedAccount.accountId && !displayedAccount.pendingId && accounts.length
+      ? "Codex has not confirmed an active profile in this window." : "");
+    const renderedContent = JSON.stringify({ codexInstalled, rows, sortOrder, resetDashboard, resetAgenda, runtimeNotice });
     if (!force && renderedContent === this.lastRenderedContent) return;
     this.lastRenderedContent = renderedContent;
     const nonce = crypto.randomBytes(16).toString("base64");
-    this.view.webview.html = renderAccountsViewHtml({ nonce, codexInstalled, accountRows: rows, sortOrder, resetDashboard, resetAgenda });
+    this.view.webview.html = renderAccountsViewHtml({ nonce, codexInstalled, accountRows: rows, sortOrder, resetDashboard, resetAgenda, runtimeNotice: escapeHtml(runtimeNotice) });
   }
 }

@@ -1,15 +1,35 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.ownedLauncher = ownedLauncher;
+exports.confirmedAccount = confirmedAccount;
 exports.evaluateSwitch = evaluateSwitch;
+function ownedLauncher(launcher, hostPid, hostStartedAt, isRunning, now = Date.now()) {
+    if (launcher?.hostPid !== hostPid || !launcher.runtimeId || !launcher.pid || !Number.isSafeInteger(launcher.pid)
+        || launcher.pid <= 0 || !Number.isFinite(launcher.startedAt) || !Number.isFinite(launcher.updatedAt)
+        || !launcher.startedAt || !launcher.updatedAt
+        || launcher.startedAt < hostStartedAt - 1000 || launcher.startedAt > launcher.updatedAt
+        || launcher.updatedAt > now || now - launcher.updatedAt >= 10000 || !isRunning(launcher.pid))
+        return;
+    return launcher;
+}
+function confirmedAccount(launcher, current) {
+    if (launcher?.accountId && launcher.runtimeId && current?.runtimeId === launcher.runtimeId
+        && current.accountId === launcher.accountId && (current.startedAt ?? 0) >= (launcher.startedAt ?? 0))
+        return current;
+}
 function evaluateSwitch(pending, current, result, launcher, progress, now = Date.now()) {
+    const live = launcher && now - (launcher.updatedAt || 0) < 10000 && (!pending.runtimeId || launcher.runtimeId === pending.runtimeId);
     const matchingResult = result?.accountId === pending.accountId && (pending.requestId
-        ? result.requestId === pending.requestId : (result.completedAt || 0) >= pending.requestedAt);
-    if (matchingResult)
-        return { done: true, error: result?.success ? undefined : result?.error || "Profile switch failed. The previous account is still active." };
-    if (current?.accountId === pending.accountId && (current.startedAt || 0) >= pending.requestedAt)
+        ? result.requestId === pending.requestId : (result.completedAt || 0) >= pending.requestedAt)
+        && (!pending.runtimeId || (live && result.runtimeId === pending.runtimeId));
+    if (matchingResult && !result?.success)
+        return { done: true, error: result?.error || "Profile switch failed." };
+    if (matchingResult && (!pending.runtimeId || (current?.runtimeId === pending.runtimeId && current.accountId === pending.accountId)))
         return { done: true };
-    const live = launcher && now - (launcher.updatedAt || 0) < 10000;
-    const matchingProgress = progress && (pending.requestId ? progress.requestId === pending.requestId : progress.accountId === pending.accountId);
+    if (!pending.runtimeId && current?.accountId === pending.accountId && (current.startedAt || 0) >= pending.requestedAt)
+        return { done: true };
+    const matchingProgress = progress && (!pending.runtimeId || progress.runtimeId === pending.runtimeId)
+        && (pending.requestId ? progress.requestId === pending.requestId : progress.accountId === pending.accountId);
     if (live && launcher.phase === "busy" && launcher.activeTurns !== false)
         return { done: false, label: "Waiting for current response" };
     if (live && launcher.phase === "busy" && launcher.activeTurns === false && now - pending.requestedAt >= 60000) {
