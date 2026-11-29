@@ -88,10 +88,10 @@ rl.on("line", (line) => {
     process.stdout.write(JSON.stringify({ method: "turn/completed", params: { turn: { error: { codexErrorInfo: "usageLimitExceeded" } } } }) + "\\n");
   }
   if (message.method === "turn/start" && message.params?.scenario === "hold") {
-    process.stdout.write(JSON.stringify({ method: "item/started", params: {} }) + "\\n");
+    process.stdout.write(JSON.stringify({ id: message.id, result: { turn: { id: "held-turn", status: "inProgress" } } }) + "\\n");
   }
   if (message.method === "test/complete") {
-    process.stdout.write(JSON.stringify({ method: "turn/completed", params: { turn: {} } }) + "\\n");
+    process.stdout.write(JSON.stringify({ method: "turn/completed", params: { turn: { id: "held-turn", status: "completed" } } }) + "\\n");
   }
   if (message.method === "test/crash" && proxyBackend && !fs.existsSync(process.env.FAKE_CRASHED)) {
     fs.writeFileSync(process.env.FAKE_CRASHED, "done");
@@ -185,7 +185,8 @@ rl.on("line", (line) => {
       { id: "third", name: "Third", codexHome: thirdHome, enabled: true },
     ],
   }));
-  child.stdin.write(JSON.stringify({ method: "turn/start", params: { scenario: "hold" } }) + "\n");
+  child.stdin.write(JSON.stringify({ id: 10, method: "turn/start", params: { scenario: "hold" } }) + "\n");
+  await waitFor(() => output.join("").includes('"id":10,"result":{"turn":{"id":"held-turn"'), 4000, errors);
   const runtimeId = JSON.parse(await fs.readFile(path.join(state, "launcher.json"), "utf8")).runtimeId;
   await fs.writeFile(path.join(state, "switch-request.json"), JSON.stringify({ accountId: "third", runtimeId }));
   await delay(750);
