@@ -1,6 +1,6 @@
 import * as vscode from "vscode";
 import { terminalCommand } from "./terminalCommand";
-import { bundledCodex, disableNativeIntegration, enableNativeIntegration, isManagedLauncher, NativeSettings, PreviousCliSetting } from "./nativeLauncher";
+import { bundledCodex, cliSettingBackup, disableNativeIntegration, enableNativeIntegration, isManagedLauncher, NativeSettings, PreviousCliSetting } from "./nativeLauncher";
 import { collectExportEntries, importProfileEntries, classifyImportFailure } from "./profileTransfer";
 import * as path from "node:path";
 import * as os from "node:os";
@@ -126,8 +126,8 @@ function nativeSettings(context: vscode.ExtensionContext): NativeSettings {
         || value?.workspaceLanguageValue !== undefined || value?.workspaceFolderLanguageValue !== undefined;
     },
     isManaged: filename => isManagedLauncher(filename, context.globalStorageUri.fsPath, context.extension.id),
-    previous: () => context.globalState.get<PreviousCliSetting>(PREVIOUS_CLI_SETTING_KEY),
-    savePrevious: previous => context.globalState.update(PREVIOUS_CLI_SETTING_KEY, previous),
+    ...cliSettingBackup(path.join(context.globalStorageUri.fsPath, "native-cli-previous.json"),
+      () => context.globalState.get<PreviousCliSetting>(PREVIOUS_CLI_SETTING_KEY)),
     update: value => chatgpt.update("cliExecutable", value, vscode.ConfigurationTarget.Global),
   };
 }

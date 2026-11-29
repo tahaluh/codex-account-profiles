@@ -1,4 +1,6 @@
 import * as path from "node:path";
+import { readFileSync } from "node:fs";
+import { writeJsonAtomic } from "./fsUtils";
 
 export function bundledCodex(extensionPath: string | undefined, exists: (filename: string) => boolean,
   platform = process.platform, arch = process.arch): string | undefined {
@@ -34,6 +36,27 @@ export interface NativeSettings {
   previous(): PreviousCliSetting | undefined;
   savePrevious(value: PreviousCliSetting | undefined): PromiseLike<void>;
   update(value: string | undefined): PromiseLike<void>;
+}
+
+export function cliSettingBackup(file: string, legacy: () => PreviousCliSetting | undefined): Pick<NativeSettings, "previous" | "savePrevious"> {
+  return {
+    previous: () => {
+      let raw: string;
+      try { raw = readFileSync(file, "utf8"); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return legacy();
+        throw error;
+      }
+      const saved = JSON.parse(raw) as PreviousCliSetting | null;
+      if (saved === null) return undefined;
+      if (typeof saved?.hadGlobalValue !== "boolean" || (saved.hadGlobalValue && typeof saved.value !== "string")) {
+        throw new Error("The previous Codex CLI setting could not be read.");
+      }
+      return saved;
+    },
+    // Keep a cleared record so the pre-upgrade Memento value cannot reappear.
+    savePrevious: value => writeJsonAtomic(file, value ?? null),
+  };
 }
 
 export async function enableNativeIntegration(settings: NativeSettings, launcher: string): Promise<void> {

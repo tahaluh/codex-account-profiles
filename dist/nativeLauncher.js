@@ -35,9 +35,12 @@ var __importStar = (this && this.__importStar) || (function () {
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.bundledCodex = bundledCodex;
 exports.isManagedLauncher = isManagedLauncher;
+exports.cliSettingBackup = cliSettingBackup;
 exports.enableNativeIntegration = enableNativeIntegration;
 exports.disableNativeIntegration = disableNativeIntegration;
 const path = __importStar(require("node:path"));
+const node_fs_1 = require("node:fs");
+const fsUtils_1 = require("./fsUtils");
 function bundledCodex(extensionPath, exists, platform = process.platform, arch = process.arch) {
     if (!extensionPath)
         return;
@@ -63,6 +66,30 @@ function isManagedLauncher(filename, storage, extensionId, platform = process.pl
     const extensionDirectory = paths.basename(paths.dirname(directory));
     return paths.basename(directory) === "bin" && extensionDirectory.startsWith(extensionId + "-")
         && /^codex-account-profiles(?:\.cmd)?$/.test(paths.basename(filename));
+}
+function cliSettingBackup(file, legacy) {
+    return {
+        previous: () => {
+            let raw;
+            try {
+                raw = (0, node_fs_1.readFileSync)(file, "utf8");
+            }
+            catch (error) {
+                if (error.code === "ENOENT")
+                    return legacy();
+                throw error;
+            }
+            const saved = JSON.parse(raw);
+            if (saved === null)
+                return undefined;
+            if (typeof saved?.hadGlobalValue !== "boolean" || (saved.hadGlobalValue && typeof saved.value !== "string")) {
+                throw new Error("The previous Codex CLI setting could not be read.");
+            }
+            return saved;
+        },
+        // Keep a cleared record so the pre-upgrade Memento value cannot reappear.
+        savePrevious: value => (0, fsUtils_1.writeJsonAtomic)(file, value ?? null),
+    };
 }
 async function enableNativeIntegration(settings, launcher) {
     if (settings.hasWorkspaceOverride())

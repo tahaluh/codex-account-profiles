@@ -6,7 +6,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { once } = require("node:events");
 const { setTimeout: delay } = require("node:timers/promises");
-const { bundledCodex, isManagedLauncher, enableNativeIntegration, disableNativeIntegration } = require("../dist/nativeLauncher");
+const { bundledCodex, cliSettingBackup, isManagedLauncher, enableNativeIntegration, disableNativeIntegration } = require("../dist/nativeLauncher");
 
 test("bundled CLI follows the extension path after an update, even when the old executable still exists", () => {
   const first = "C:\\VS Code\\openai.chatgpt-1";
@@ -51,6 +51,32 @@ test("enabling and upgrading managed paths preserves a custom value and supports
   override = true;
   await assert.rejects(enableNativeIntegration(settings, launcher), /workspace override/);
   assert.equal(global, "C:\\updated\\codex.exe");
+});
+
+test("CLI setting backup survives consecutive enable and disable cycles and migration", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "codex-cli-setting-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "native-cli-previous.json");
+  const legacy = () => ({ hadGlobalValue: true, value: "before upgrade" });
+  let current = "managed";
+  const settings = () => ({
+    ...cliSettingBackup(file, legacy),
+    globalValue: () => current,
+    hasWorkspaceOverride: () => false,
+    isManaged: value => value === "managed",
+    update: async value => { current = value; },
+  });
+  await disableNativeIntegration(settings());
+  assert.equal(current, "before upgrade");
+  assert.equal(settings().previous(), undefined);
+  current = undefined;
+  await enableNativeIntegration(settings(), "managed");
+  await disableNativeIntegration(settings());
+  assert.equal(current, undefined);
+  current = "new custom CLI";
+  await enableNativeIntegration(settings(), "managed");
+  await disableNativeIntegration(settings());
+  assert.equal(current, "new custom CLI");
 });
 
 const windows = process.platform === "win32" && process.arch === "x64";

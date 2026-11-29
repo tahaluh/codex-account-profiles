@@ -154,8 +154,7 @@ function nativeSettings(context) {
                 || value?.workspaceLanguageValue !== undefined || value?.workspaceFolderLanguageValue !== undefined;
         },
         isManaged: filename => (0, nativeLauncher_1.isManagedLauncher)(filename, context.globalStorageUri.fsPath, context.extension.id),
-        previous: () => context.globalState.get(PREVIOUS_CLI_SETTING_KEY),
-        savePrevious: previous => context.globalState.update(PREVIOUS_CLI_SETTING_KEY, previous),
+        ...(0, nativeLauncher_1.cliSettingBackup)(path.join(context.globalStorageUri.fsPath, "native-cli-previous.json"), () => context.globalState.get(PREVIOUS_CLI_SETTING_KEY)),
         update: value => chatgpt.update("cliExecutable", value, vscode.ConfigurationTarget.Global),
     };
 }
