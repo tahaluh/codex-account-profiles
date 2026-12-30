@@ -1,6 +1,6 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { evaluateSwitch } = require("../dist/switchState");
+const { evaluateSwitch, ownedLauncher, confirmedAccount } = require("../dist/switchState");
 const now = 200000;
 const pending = { accountId: "b", requestedAt: now - 20000, requestId: "new" };
 
@@ -36,4 +36,19 @@ test("a switch whose progress stops updating cannot remain pending forever", () 
     { updatedAt: now, phase: "switching" }, { requestId: "new", phase: "switching", updatedAt: 1 }, now);
   assert.equal(state.done, true);
   assert.match(state.error, /did not complete/);
+});
+
+test("runtime confirmation rejects foreign owners, stale files and replaced launchers", () => {
+  const live = { hostPid: 10, pid: 30, runtimeId: "session", startedAt: now - 200, updatedAt: now, accountId: "a" };
+  assert.equal(ownedLauncher(live, 10, now - 500, pid => pid === 30, now), live);
+  assert.equal(ownedLauncher(live, 11, now - 500, () => true, now), undefined);
+  assert.equal(ownedLauncher(live, 10, now + 1200, () => true, now), undefined);
+  assert.equal(ownedLauncher({ ...live, startedAt: now - 11000, updatedAt: now - 11000 }, 10, now - 12000, () => true, now), undefined);
+  assert.equal(ownedLauncher(live, 10, now - 500, () => false, now), undefined);
+  assert.equal(confirmedAccount(live, { runtimeId: "old", startedAt: now, accountId: "a" }), undefined);
+  assert.equal(confirmedAccount(live, { runtimeId: "session", startedAt: now, accountId: "b" }), undefined);
+  const request = { ...pending, runtimeId: "session", requestedAt: now - 1000 };
+  const result = { accountId: "b", requestId: "new", runtimeId: "session", success: true };
+  assert.equal(evaluateSwitch(request, undefined, result, live, undefined, now).done, false);
+  assert.equal(evaluateSwitch(request, { accountId: "b", runtimeId: "session" }, result, live, undefined, now).done, true);
 });

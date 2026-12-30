@@ -43,4 +43,22 @@ function runtimeDataDir(dataDir, env = process.env) {
   return path.join(dataDir, "runtime", createHash("sha256").update(instance).digest("hex").slice(0, 24));
 }
 
-module.exports = { CURRENT_STORAGE_ID, TEMPORARY_STORAGE_ID, dataDirCandidates, resolveDataDir, storageRoots, runtimeDataDir };
+function hostRuntimeDir(dataDir, hostPid) {
+  return path.join(dataDir, "runtime", `host-${hostPid}`);
+}
+
+function launcherHost(env = process.env, parentPid = process.ppid) {
+  const hostPid = Number(env.CODEX_ACCOUNT_PROFILES_HOST_PID);
+  const startedAt = Number(env.CODEX_ACCOUNT_PROFILES_HOST_STARTED_AT);
+  if (env.CODEX_ACCOUNT_PROFILES_NATIVE_INTEGRATION === "1"
+    && Number(env.CODEX_ACCOUNT_PROFILES_LAUNCHER_PID) === parentPid
+    && Number.isSafeInteger(hostPid) && hostPid > 0 && Number.isFinite(startedAt) && startedAt > 0) {
+    return { hostPid, hostStartedAt: startedAt };
+  }
+  return {
+    hostPid: parentPid,
+    hostStartedAt: hostPid === parentPid && Number.isFinite(startedAt) && startedAt > 0 ? startedAt : undefined,
+  };
+}
+
+module.exports = { CURRENT_STORAGE_ID, TEMPORARY_STORAGE_ID, dataDirCandidates, resolveDataDir, storageRoots, runtimeDataDir, hostRuntimeDir, launcherHost };
